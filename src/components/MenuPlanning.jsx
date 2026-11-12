@@ -181,14 +181,16 @@ const MenuPlanning = () => {
   const handleDownloadMenuPdf = (templateId = selectedTemplate, isAllSessions = true) => {
     if (!currentEvent) return;
     const resolvedVenue = resolveEventVenue(currentEvent, venues);
+    const effectiveSubFunctions = (draftSubFunctions && draftSubFunctions.length > 0) ? draftSubFunctions : (currentEvent.subFunctions || []);
     const effectiveEvent = {
       ...currentEvent,
       venue: resolvedVenue || currentEvent.venue || '',
       venueName: resolvedVenue || currentEvent.venueName || '',
       menuNotes: eventMenuNotes !== undefined ? eventMenuNotes : (currentEvent.menuNotes || ''),
-      subFunctions: (draftSubFunctions && draftSubFunctions.length > 0) ? draftSubFunctions : (currentEvent.subFunctions || [])
+      subFunctions: effectiveSubFunctions
     };
-    const subTarget = isAllSessions ? 'all' : selectedSub;
+    const activeSub = effectiveSubFunctions.find(sf => sf.id === selectedSub?.id) || selectedSub;
+    const subTarget = isAllSessions ? 'all' : activeSub;
     const res = generateOccasionMenuPdf(effectiveEvent, subTarget, companyProfile, templateId, dishes);
     downloadPdfBlob(res.blob, res.filename);
   };
@@ -196,14 +198,16 @@ const MenuPlanning = () => {
   const handlePrintMenuPdf = (templateId = selectedTemplate, isAllSessions = true) => {
     if (!currentEvent) return;
     const resolvedVenue = resolveEventVenue(currentEvent, venues);
+    const effectiveSubFunctions = (draftSubFunctions && draftSubFunctions.length > 0) ? draftSubFunctions : (currentEvent.subFunctions || []);
     const effectiveEvent = {
       ...currentEvent,
       venue: resolvedVenue || currentEvent.venue || '',
       venueName: resolvedVenue || currentEvent.venueName || '',
       menuNotes: eventMenuNotes !== undefined ? eventMenuNotes : (currentEvent.menuNotes || ''),
-      subFunctions: (draftSubFunctions && draftSubFunctions.length > 0) ? draftSubFunctions : (currentEvent.subFunctions || [])
+      subFunctions: effectiveSubFunctions
     };
-    const subTarget = isAllSessions ? 'all' : selectedSub;
+    const activeSub = effectiveSubFunctions.find(sf => sf.id === selectedSub?.id) || selectedSub;
+    const subTarget = isAllSessions ? 'all' : activeSub;
     const res = generateOccasionMenuPdf(effectiveEvent, subTarget, companyProfile, templateId, dishes);
     printPdfBlob(res.blob);
   };
@@ -366,12 +370,24 @@ const MenuPlanning = () => {
     setSavingPax(true);
     setPaxSaveError('');
     try {
+      const extraFields = {
+        date: selectedSub.date || currentEvent.date || '',
+        servingType: selectedSub.servingType || selectedSub.serviceStyle || 'Buffet',
+        serviceStyle: selectedSub.servingType || selectedSub.serviceStyle || 'Buffet',
+        startTime: selectedSub.startTime || selectedSub.time || '',
+        endTime: selectedSub.endTime || ''
+      };
       if (typeof savePaxDetails === 'function') {
-        await savePaxDetails(currentEvent.id, selectedSub.id, paxNum, selectedSub.pricePerPlate);
+        await savePaxDetails(currentEvent.id, selectedSub.id, paxNum, selectedSub.pricePerPlate, extraFields);
       } else {
         const updatedSf = (currentEvent.subFunctions || []).map(sf => {
           if (sf.id === selectedSub.id) {
-            return { ...sf, guestCount: paxNum };
+            return {
+              ...sf,
+              guestCount: paxNum,
+              ...(selectedSub.pricePerPlate !== undefined ? { pricePerPlate: selectedSub.pricePerPlate } : {}),
+              ...extraFields
+            };
           }
           return sf;
         });
@@ -381,10 +397,10 @@ const MenuPlanning = () => {
         });
       }
       setTimeout(() => refreshEventTotals(selectedEventId), 50);
-      setPaxSaveSuccess('Pax details saved successfully');
+      setPaxSaveSuccess('Session details saved successfully');
       setTimeout(() => setPaxSaveSuccess(''), 3000);
     } catch (err) {
-      setPaxSaveError(err.message || 'Failed to save Pax details');
+      setPaxSaveError(err.message || 'Failed to save session details');
     } finally {
       setSavingPax(false);
     }
@@ -841,10 +857,14 @@ const getDiningOrderIndex = (catName, menuCats = []) => {
               }}>
                 {(() => {
                   const savedSub = currentEvent?.subFunctions?.find(sf => sf.id === selectedSub?.id);
-                  const isPaxDirty = Boolean(
+                  const isSessionDirty = Boolean(
                     selectedSub && savedSub && (
                       Number(selectedSub.guestCount) !== Number(savedSub.guestCount) ||
-                      (selectedSub.pricePerPlate !== undefined && selectedSub.pricePerPlate !== (savedSub.pricePerPlate ?? ''))
+                      (selectedSub.pricePerPlate !== undefined && selectedSub.pricePerPlate !== (savedSub.pricePerPlate ?? '')) ||
+                      (selectedSub.date || '') !== (savedSub.date || '') ||
+                      (selectedSub.servingType || selectedSub.serviceStyle || 'Buffet') !== (savedSub.servingType || savedSub.serviceStyle || 'Buffet') ||
+                      (selectedSub.startTime || '') !== (savedSub.startTime || savedSub.time || '') ||
+                      (selectedSub.endTime || '') !== (savedSub.endTime || '')
                     )
                   );
                   return (
@@ -853,7 +873,7 @@ const getDiningOrderIndex = (catName, menuCats = []) => {
                         <label style={{ fontSize: '0.72rem', fontWeight: 700, color: 'var(--color-primary)', display: 'block', margin: 0 }}>
                           Session Headcount (PAX)
                         </label>
-                        {isPaxDirty && (
+                        {isSessionDirty && (
                           <span style={{ fontSize: '0.65rem', background: '#FEF3C7', color: '#92400E', padding: '0.1rem 0.4rem', borderRadius: '4px', fontWeight: 700 }}>
                             Unsaved Changes
                           </span>
@@ -872,15 +892,15 @@ const getDiningOrderIndex = (catName, menuCats = []) => {
                             padding: '0.35rem 0.55rem',
                             fontWeight: 700,
                             width: '95px',
-                            borderColor: isPaxDirty ? '#F59E0B' : undefined
+                            borderColor: isSessionDirty ? '#F59E0B' : undefined
                           }}
                         />
                         <button
                           type="button"
                           className="btn btn-primary btn-small"
                           onClick={handleSavePax}
-                          disabled={!isEditable || savingPax || !isPaxDirty}
-                          title="Save Pax and Rate details without submitting full menu"
+                          disabled={!isEditable || savingPax || !isSessionDirty}
+                          title="Save Pax, Rate, Date & Serving Style without submitting full menu"
                           style={{
                             padding: '0.38rem 0.65rem',
                             fontSize: '0.74rem',
@@ -888,9 +908,9 @@ const getDiningOrderIndex = (catName, menuCats = []) => {
                             alignItems: 'center',
                             gap: '0.3rem',
                             whiteSpace: 'nowrap',
-                            background: isPaxDirty ? 'var(--color-primary)' : 'rgba(0,0,0,0.12)',
-                            color: isPaxDirty ? '#fff' : 'var(--text-secondary)',
-                            cursor: (!isEditable || savingPax || !isPaxDirty) ? 'not-allowed' : 'pointer',
+                            background: isSessionDirty ? 'var(--color-primary)' : 'rgba(0,0,0,0.12)',
+                            color: isSessionDirty ? '#fff' : 'var(--text-secondary)',
+                            cursor: (!isEditable || savingPax || !isSessionDirty) ? 'not-allowed' : 'pointer',
                             flexShrink: 0
                           }}
                         >
@@ -902,7 +922,7 @@ const getDiningOrderIndex = (catName, menuCats = []) => {
                           ) : (
                             <>
                               <Save size={13} />
-                              <span>Save Pax Details</span>
+                              <span>Save Session Details</span>
                             </>
                           )}
                         </button>
@@ -948,6 +968,26 @@ const getDiningOrderIndex = (catName, menuCats = []) => {
                     disabled={!isEditable}
                     style={{ fontSize: '0.82rem', padding: '0.35rem 0.55rem', width: '100%' }}
                   />
+                </div>
+                <div style={{ flex: '1 1 150px', minWidth: '140px', maxWidth: '180px' }}>
+                  <label style={{ fontSize: '0.72rem', fontWeight: 700, color: 'var(--color-primary)', display: 'block', marginBottom: '0.3rem' }}>
+                    Serving Style
+                  </label>
+                  <select
+                    className="form-input"
+                    value={selectedSub.servingType || selectedSub.serviceStyle || 'Buffet'}
+                    onChange={e => {
+                      const val = e.target.value;
+                      handleUpdateSelectedSubField('servingType', val);
+                      handleUpdateSelectedSubField('serviceStyle', val);
+                    }}
+                    disabled={!isEditable}
+                    style={{ fontSize: '0.82rem', padding: '0.35rem 0.55rem', width: '100%', fontWeight: 600 }}
+                  >
+                    <option value="Buffet">Buffet</option>
+                    <option value="Plantain Leaf">Plantain Leaf (Planten)</option>
+                    <option value="VIP Table Service">VIP Table Service</option>
+                  </select>
                 </div>
                 <div style={{ flex: '1 1 110px', minWidth: '110px', maxWidth: '140px' }}>
                   <label style={{ fontSize: '0.72rem', fontWeight: 700, color: 'var(--color-primary)', display: 'block', marginBottom: '0.3rem' }}>
@@ -1480,6 +1520,53 @@ const getDiningOrderIndex = (catName, menuCats = []) => {
                 );
               })}
             </div>
+
+            {selectedSub && (
+              <div style={{
+                background: 'rgba(253, 248, 237, 0.95)',
+                border: '1px solid rgba(210, 180, 130, 0.55)',
+                borderRadius: '10px',
+                padding: '0.75rem 1rem',
+                marginBottom: '1rem',
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                flexWrap: 'wrap',
+                gap: '0.65rem'
+              }}>
+                <div>
+                  <div style={{ fontSize: '0.82rem', fontWeight: 800, color: 'var(--color-primary)' }}>
+                    Export Current Session: {selectedSub.name || 'Session'}
+                  </div>
+                  <div style={{ fontSize: '0.74rem', color: 'var(--text-secondary)', marginTop: '0.15rem' }}>
+                    Date: <strong>{selectedSub.date || currentEvent?.date || 'N/A'}</strong> | Serving: <strong>{selectedSub.servingType || selectedSub.serviceStyle || 'Buffet'}</strong> | Pax: <strong>{selectedSub.guestCount || 0}</strong>
+                  </div>
+                </div>
+                <div style={{ display: 'flex', gap: '0.45rem', alignItems: 'center' }}>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-small"
+                    onClick={() => handlePrintMenuPdf(selectedTemplate, false)}
+                    style={{ fontSize: '0.78rem', padding: '0.3rem 0.65rem', display: 'flex', alignItems: 'center', gap: '0.35rem' }}
+                    title="Print only this selected session PDF"
+                  >
+                    <Printer size={13} /> Print Session
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-small"
+                    onClick={() => {
+                      handleDownloadMenuPdf(selectedTemplate, false);
+                      setIsMenuPdfModalOpen(false);
+                    }}
+                    style={{ fontSize: '0.78rem', padding: '0.3rem 0.75rem', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '0.35rem' }}
+                    title="Download only this selected session PDF with its specific date & serving style"
+                  >
+                    <Download size={13} /> Download Session PDF
+                  </button>
+                </div>
+              </div>
+            )}
 
             <div style={{ display: 'flex', gap: '0.65rem', justifyContent: 'flex-end', flexWrap: 'wrap', borderTop: '1px solid var(--border-color)', paddingTop: '1rem', alignItems: 'center' }}>
               <button

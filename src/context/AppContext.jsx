@@ -1751,7 +1751,7 @@ export const AppProvider = ({ children }) => {
     }
   };
 
-  const savePaxDetails = async (eventId, subFunctionId, newGuestCount, pricePerPlate) => {
+  const savePaxDetails = async (eventId, subFunctionId, newGuestCount, pricePerPlate, extraFields = {}) => {
     if (!eventId) throw new Error('Event ID is required to save Pax');
     const paxNum = parseInt(newGuestCount, 10);
     if (isNaN(paxNum) || paxNum <= 0) {
@@ -1767,6 +1767,8 @@ export const AppProvider = ({ children }) => {
       }
     }
 
+    const servingStyleVal = extraFields?.servingType || extraFields?.serviceStyle;
+
     // Clone event and update designated session headcount without touching menuItems or instructions
     const updatedEvent = {
       ...currentEvent,
@@ -1775,12 +1777,20 @@ export const AppProvider = ({ children }) => {
           return {
             ...sf,
             guestCount: paxNum,
-            ...(pricePerPlate !== undefined && !isNaN(Number(pricePerPlate)) ? { pricePerPlate: Number(pricePerPlate) } : {})
+            ...(pricePerPlate !== undefined && !isNaN(Number(pricePerPlate)) ? { pricePerPlate: Number(pricePerPlate) } : {}),
+            ...(extraFields?.date ? { date: extraFields.date } : {}),
+            ...(servingStyleVal ? { servingType: servingStyleVal, serviceStyle: servingStyleVal } : {}),
+            ...(extraFields?.startTime ? { startTime: extraFields.startTime, time: extraFields.startTime } : {}),
+            ...(extraFields?.endTime ? { endTime: extraFields.endTime } : {})
           };
         }
         return sf;
       })
     };
+
+    if (extraFields?.date && (!updatedEvent.date || updatedEvent.subFunctions.length === 1)) {
+      updatedEvent.date = extraFields.date;
+    }
 
     // Recompute total guestCount
     if (Array.isArray(updatedEvent.subFunctions) && updatedEvent.subFunctions.length > 0) {
@@ -1805,7 +1815,7 @@ export const AppProvider = ({ children }) => {
     try {
       const res = await apiCall(`/events/${encodeURIComponent(targetId)}/pax`, {
         method: 'PUT',
-        body: JSON.stringify({ subFunctionId, guestCount: paxNum, pricePerPlate }),
+        body: JSON.stringify({ subFunctionId, guestCount: paxNum, pricePerPlate, ...(extraFields || {}) }),
         returnErrorResponse: true
       });
       if (res && !res.__httpError) {

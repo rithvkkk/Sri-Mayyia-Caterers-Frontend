@@ -76,7 +76,7 @@ const EventBooking = () => {
   
   // Subfunctions builder in form
   const [subFunctionsList, setSubFunctionsList] = useState([
-    { name: '', date: '', startTime: '', endTime: '', guestCount: '', pricePerPlate: '', menuItems: [], clientNotes: '' }
+    { name: '', date: '', startTime: '', endTime: '', guestCount: '', pricePerPlate: '', servingType: 'Buffet', serviceStyle: 'Buffet', menuItems: [], clientNotes: '' }
   ]);
   const [addonsList, setAddonsList] = useState([]);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -532,7 +532,7 @@ const EventBooking = () => {
   };
 
   const addSubFunctionRow = () => {
-    setSubFunctionsList([...subFunctionsList, { name: '', date: primaryDate || '', guestCount: '', menuItems: [], clientNotes: '' }]);
+    setSubFunctionsList([...subFunctionsList, { name: '', date: primaryDate || '', guestCount: '', servingType: 'Buffet', serviceStyle: 'Buffet', menuItems: [], clientNotes: '' }]);
   };
 
   const removeSubFunctionRow = (index) => {
@@ -1333,6 +1333,8 @@ const EventBooking = () => {
                           endTime: '',
                           guestCount: 100,
                           pricePerPlate: selectedEvent.billing?.pricePerPlate || selectedEvent.pricePerPlate || 800,
+                          servingType: 'Buffet',
+                          serviceStyle: 'Buffet',
                           menuItems: [],
                           clientNotes: ''
                         };
@@ -1434,7 +1436,7 @@ const EventBooking = () => {
                           </div>
                         </div>
 
-                        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.4rem' }}>
+                        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1.1fr', gap: '0.4rem' }}>
                           <div>
                             <label style={{ fontSize: '0.68rem', color: 'var(--text-secondary)', display: 'block', marginBottom: '0.15rem' }}>Headcount (PAX)</label>
                             <input
@@ -1473,6 +1475,25 @@ const EventBooking = () => {
                               style={{ fontSize: '0.78rem', padding: '0.25rem 0.4rem' }}
                             />
                           </div>
+                          <div>
+                            <label style={{ fontSize: '0.68rem', color: 'var(--text-secondary)', display: 'block', marginBottom: '0.15rem' }}>Serving Style</label>
+                            <select
+                              className="form-input"
+                              value={sf.servingType || sf.serviceStyle || 'Buffet'}
+                              onChange={e => {
+                                const val = e.target.value;
+                                setEditDraft(d => ({
+                                  ...d,
+                                  subFunctions: d.subFunctions.map((item, i) => i === idx ? { ...item, servingType: val, serviceStyle: val } : item)
+                                }));
+                              }}
+                              style={{ fontSize: '0.78rem', padding: '0.25rem 0.4rem' }}
+                            >
+                              <option value="Buffet">Buffet</option>
+                              <option value="Plantain Leaf">Plantain Leaf</option>
+                              <option value="VIP Table Service">VIP Table Service</option>
+                            </select>
+                          </div>
                         </div>
                       </div>
                     ))}
@@ -1483,8 +1504,9 @@ const EventBooking = () => {
                       <div key={sf.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '0.75rem', border: '1px solid var(--border-color)', borderRadius: '8px', background: 'rgba(255, 255, 255, 0.55)' }}>
                         <div>
                           <div style={{ fontWeight: 600, fontSize: '0.9rem' }}>{sf.name}</div>
-                          <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', display: 'flex', gap: '0.75rem', marginTop: '0.15rem', flexWrap: 'wrap' }}>
+                          <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', display: 'flex', gap: '0.75rem', marginTop: '0.15rem', flexWrap: 'wrap', alignItems: 'center' }}>
                             <span>{sf.date || selectedEvent.date}</span>
+                            <span className="badge badge-info" style={{ fontSize: '0.68rem', padding: '0.1rem 0.4rem' }}>{sf.servingType || sf.serviceStyle || 'Buffet'}</span>
                             {(sf.startTime || sf.time) && <span>🕒 {sf.startTime || sf.time}{sf.endTime ? ` - ${sf.endTime}` : ''}</span>}
                             <span>Rate: ₹{sf.pricePerPlate || selectedEvent.billing?.pricePerPlate || selectedEvent.pricePerPlate || 800}/plate</span>
                             <span>{(sf.menuItems || []).length} Dishes</span>
@@ -2219,13 +2241,27 @@ const EventBooking = () => {
                         style={{ width: '135px', fontSize: '0.82rem' }}
                         title="Subfunction execution date"
                       />
+                      <select
+                        className="form-input"
+                        value={sf.servingType || sf.serviceStyle || 'Buffet'}
+                        onChange={e => {
+                          updateSubFunctionRow(index, 'servingType', e.target.value);
+                          updateSubFunctionRow(index, 'serviceStyle', e.target.value);
+                        }}
+                        style={{ width: '130px', fontSize: '0.82rem' }}
+                        title="Serving Style"
+                      >
+                        <option value="Buffet">Buffet</option>
+                        <option value="Plantain Leaf">Plantain Leaf</option>
+                        <option value="VIP Table Service">VIP Table Service</option>
+                      </select>
                       <input
                         className="form-input"
                         type="number"
                         placeholder="Pax"
                         value={sf.guestCount}
                         onChange={e => updateSubFunctionRow(index, 'guestCount', parseInt(e.target.value, 10))}
-                        style={{ width: '80px', fontSize: '0.82rem' }}
+                        style={{ width: '75px', fontSize: '0.82rem' }}
                         required
                       />
                       <button

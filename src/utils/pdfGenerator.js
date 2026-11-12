@@ -1730,7 +1730,7 @@ export const generateVectorOccasionMenuPdf = (event, subFunction, companyProfile
     doc.setTextColor(255, 255, 255);
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(18);
-    doc.text(companyProfile?.name ? companyProfile.name.toUpperCase() : 'K R ANANTH MAYIA CATERING', pw / 2, 27, { align: 'center' });
+    doc.text(companyProfile?.name ? companyProfile.name.toUpperCase() : 'K R ANANTH MAYIA CATERERS', pw / 2, 27, { align: 'center' });
 
     doc.setFontSize(10);
     doc.setFont('helvetica', 'italic');
@@ -1986,18 +1986,25 @@ const formatCoverDate = (dateStr) => {
 /**
  * Formats date into DD.MM.YYYY e.g. "02.05.2026"
  */
-const formatMenuDateDDMMYYYY = (dateStr) => {
+export const formatMenuDateDDMMYYYY = (dateStr) => {
   if (!dateStr) return '';
-  if (/^\d{2}\.\d{2}\.\d{4}$/.test(dateStr)) return dateStr;
+  const s = String(dateStr).trim();
+  if (/^\d{2}\.\d{2}\.\d{4}$/.test(s)) return s;
+  if (/^\d{4}-\d{2}-\d{2}/.test(s)) {
+    const parts = s.split('T')[0].split('-');
+    if (parts.length === 3 && parts[0] && parts[1] && parts[2]) {
+      return `${parts[2]}.${parts[1]}.${parts[0]}`;
+    }
+  }
   try {
     const d = new Date(dateStr);
-    if (isNaN(d.getTime())) return dateStr;
+    if (isNaN(d.getTime())) return s;
     const day = String(d.getDate()).padStart(2, '0');
     const month = String(d.getMonth() + 1).padStart(2, '0');
     const year = d.getFullYear();
     return `${day}.${month}.${year}`;
   } catch (e) {
-    return dateStr;
+    return s;
   }
 };
 
@@ -2152,7 +2159,7 @@ export const generateExecutiveMenuPdf = (event, subFunction, companyProfile, dis
       doc.setFont('times', 'bold');
       doc.setFontSize(16);
       doc.setTextColor(...redColor);
-      doc.text((companyProfile?.name || 'K R ANANTH MAYIA CATERING').toUpperCase(), 24, currentY + 12);
+      doc.text((companyProfile?.name || 'K R ANANTH MAYIA CATERERS').toUpperCase(), 24, currentY + 12);
     }
   }
 
@@ -3031,7 +3038,9 @@ export const generateOccasionMenuPdf = (event, subFunction, companyProfile, temp
   // Sort all sessions in strict chronological order
   subList = sortSubFunctionsChronologically(subList, event?.date);
 
-  const rawCoverDate = event?.date || subList[0]?.date || new Date().toISOString().split('T')[0];
+  const rawCoverDate = (!isAllSessions && subList[0]?.date)
+    ? subList[0].date
+    : (event?.date || subList[0]?.date || new Date().toISOString().split('T')[0]);
   const coverDateText = formatCoverDate(rawCoverDate);
   const coverEventText = (event?.eventType || event?.title || 'GRAND WEDDING RECEPTION') +
     (event?.customer?.name ? ` - ${event.customer.name}` : '');
@@ -3179,7 +3188,18 @@ export const generateOccasionMenuPdf = (event, subFunction, companyProfile, temp
     const rawSubDate = sub.date || event?.date || new Date().toISOString().split('T')[0];
     const dateText = formatMenuDateDDMMYYYY(rawSubDate);
     const occasionText = sub.occasion || sub.name || event?.eventType || 'Banquet';
-    const servingText = sub.servingType || sub.mealType || event?.serviceStyle || 'Buffet';
+    const rawServing = String(sub.servingType || sub.serviceStyle || sub.mealType || event?.servingType || event?.serviceStyle || 'Buffet').trim();
+    let servingText = 'BUFFET';
+    const lowerServing = rawServing.toLowerCase();
+    if (lowerServing.includes('plant') || lowerServing.includes('leaf')) {
+      servingText = 'PLANTAIN LEAF';
+    } else if (lowerServing.includes('buffet')) {
+      servingText = 'BUFFET';
+    } else if (lowerServing.includes('vip') || lowerServing.includes('table')) {
+      servingText = 'VIP TABLE SERVICE';
+    } else {
+      servingText = rawServing.toUpperCase();
+    }
     const subCleanName = sub.name ? sub.name.toUpperCase().replace(/^MENU\s+FOR\s+/i, '') : 'BANQUET';
 
     // Centered Dishes in Item Column
