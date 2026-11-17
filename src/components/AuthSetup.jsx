@@ -62,6 +62,9 @@ const AuthSetup = () => {
   const effectiveMasterMenuCategories = (masterMenuCategories && masterMenuCategories.length > 0)
     ? masterMenuCategories
     : effectiveMenuCategories.filter(c => c.type !== 'LIVE_STATION');
+  const effectiveLiveStationCategories = (liveStationCategories && liveStationCategories.length > 0)
+    ? liveStationCategories
+    : effectiveMenuCategories.filter(c => c.type === 'LIVE_STATION');
 
   // Search, Filter & Pagination States for Menu Dishes & Recipes
   const [dishSearchTerm, setDishSearchTerm] = useState('');
@@ -101,21 +104,49 @@ const AuthSetup = () => {
     return [...(rawMaterials || [])].sort((a, b) => (a.name || '').localeCompare(b.name || ''));
   }, [rawMaterials]);
 
-  // Combined list of all available categories for dishes (master categories + existing dish categories)
-  const allAvailableDishCategories = useMemo(() => {
+  // Master Menu Categories (Main Food Items)
+  const mainFoodCategories = useMemo(() => {
     const set = new Set();
     (effectiveMasterMenuCategories || []).forEach(cat => {
       const name = typeof cat === 'string' ? cat : cat?.name;
       if (name && name.trim()) set.add(name.trim());
     });
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [effectiveMasterMenuCategories]);
+
+  // Live Station Categories (Live Counters)
+  const liveCounterCategories = useMemo(() => {
+    const set = new Set();
+    (effectiveLiveStationCategories || []).forEach(cat => {
+      const name = typeof cat === 'string' ? cat : cat?.name;
+      if (name && name.trim()) set.add(name.trim());
+    });
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [effectiveLiveStationCategories]);
+
+  // Other categories present on existing dishes not found in master menu or live station lists
+  const otherDishCategories = useMemo(() => {
+    const mainSet = new Set(mainFoodCategories.map(c => c.trim().toLowerCase()));
+    const liveSet = new Set(liveCounterCategories.map(c => c.trim().toLowerCase()));
+    const set = new Set();
     (dishes || []).forEach(d => {
       if (d && d.category && d.category.trim()) {
-        set.add(d.category.trim());
+        const trimmed = d.category.trim();
+        const lower = trimmed.toLowerCase();
+        if (!mainSet.has(lower) && !liveSet.has(lower)) {
+          set.add(trimmed);
+        }
       }
     });
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [mainFoodCategories, liveCounterCategories, dishes]);
+
+  // Combined list of all available categories for dishes (Main Food Items + Live Counters + Other)
+  const allAvailableDishCategories = useMemo(() => {
+    const set = new Set([...mainFoodCategories, ...liveCounterCategories, ...otherDishCategories]);
     if (set.size === 0) set.add('WELCOME DRINK');
     return Array.from(set).sort((a, b) => a.localeCompare(b));
-  }, [effectiveMasterMenuCategories, dishes]);
+  }, [mainFoodCategories, liveCounterCategories, otherDishCategories]);
 
   // Derived unique categories for Dishes
   const dishCategoriesList = useMemo(() => {
@@ -224,6 +255,7 @@ const AuthSetup = () => {
   });
   const [dishFormErrors, setDishFormErrors] = useState({});
   const [isSubmittingDish, setIsSubmittingDish] = useState(false);
+  const [dishModalCatFilter, setDishModalCatFilter] = useState('ALL'); // 'ALL' | 'MENU' | 'LIVE_STATION'
 
   // Inline Category Creation Modal States
   const [isAddCategoryModalOpen, setIsAddCategoryModalOpen] = useState(false);
@@ -414,6 +446,7 @@ const AuthSetup = () => {
   const handleOpenAddDishModal = async () => {
     cancelEdit();
     setDishFormErrors({});
+    setDishModalCatFilter('ALL');
     let nextNum = 'DISH-????';
     try {
       if (typeof getNextDishNumber === 'function') {
@@ -422,11 +455,10 @@ const AuthSetup = () => {
     } catch (e) {
       console.warn('Could not fetch next dish number:', e);
     }
-    const defaultCat = allAvailableDishCategories[0] || 'WELCOME DRINK';
     setDishForm({
       dishNumber: nextNum,
       name: '',
-      category: defaultCat,
+      category: '',
       subCategory: '',
       cuisine: '',
       price: 100,
@@ -537,6 +569,12 @@ const AuthSetup = () => {
         category: created?.name || cleanName
       }));
       setDishFormErrors(prev => ({ ...prev, category: null }));
+
+      // Keep or update modal category filter to ensure the new category is visible
+      const createdType = categoryForm.type || 'MENU';
+      if (dishModalCatFilter !== 'ALL' && dishModalCatFilter !== createdType) {
+        setDishModalCatFilter(createdType);
+      }
 
       // ALSO auto-select in the existing dish editor if currently editing a dish!
       if (editingId) {
@@ -1028,9 +1066,27 @@ const AuthSetup = () => {
                 }}
               >
                 <option value="All">All Categories ({dishes.length})</option>
-                {dishCategoriesList.map(cat => (
-                  <option key={cat} value={cat}>{cat}</option>
-                ))}
+                {mainFoodCategories.length > 0 && (
+                  <optgroup label={`🍽️ Main Food Items (${mainFoodCategories.length})`}>
+                    {mainFoodCategories.map(cat => (
+                      <option key={`flt_m_${cat}`} value={cat}>{cat}</option>
+                    ))}
+                  </optgroup>
+                )}
+                {liveCounterCategories.length > 0 && (
+                  <optgroup label={`⚡ Live Counters (${liveCounterCategories.length})`}>
+                    {liveCounterCategories.map(cat => (
+                      <option key={`flt_l_${cat}`} value={cat}>{cat}</option>
+                    ))}
+                  </optgroup>
+                )}
+                {otherDishCategories.length > 0 && (
+                  <optgroup label={`📁 Other Existing Categories (${otherDishCategories.length})`}>
+                    {otherDishCategories.map(cat => (
+                      <option key={`flt_o_${cat}`} value={cat}>{cat}</option>
+                    ))}
+                  </optgroup>
+                )}
               </select>
 
               {(dishSearchTerm.trim() || dishCategoryFilter !== 'All') && (
@@ -1255,9 +1311,28 @@ const AuthSetup = () => {
                           }
                         }}
                       >
-                        {allAvailableDishCategories.map(cat => (
-                          <option key={cat} value={cat}>{cat}</option>
-                        ))}
+                        <option value="">-- Select Category --</option>
+                        {mainFoodCategories.length > 0 && (
+                          <optgroup label={`🍽️ Main Food Items (${mainFoodCategories.length})`}>
+                            {mainFoodCategories.map(cat => (
+                              <option key={`edit_m_${cat}`} value={cat}>{cat}</option>
+                            ))}
+                          </optgroup>
+                        )}
+                        {liveCounterCategories.length > 0 && (
+                          <optgroup label={`⚡ Live Counters (${liveCounterCategories.length})`}>
+                            {liveCounterCategories.map(cat => (
+                              <option key={`edit_l_${cat}`} value={cat}>{cat}</option>
+                            ))}
+                          </optgroup>
+                        )}
+                        {otherDishCategories.length > 0 && (
+                          <optgroup label={`📁 Other Existing Categories (${otherDishCategories.length})`}>
+                            {otherDishCategories.map(cat => (
+                              <option key={`edit_o_${cat}`} value={cat}>{cat}</option>
+                            ))}
+                          </optgroup>
+                        )}
                         {tempData.category && !allAvailableDishCategories.includes(tempData.category) && (
                           <option value={tempData.category}>{tempData.category}</option>
                         )}
@@ -2533,21 +2608,50 @@ const AuthSetup = () => {
                 )}
               </div>
 
-              {/* Category with inline '+ Create New Category' */}
+              {/* Category with inline '+ Create New Category' & Live Counter / Main Food classification */}
               <div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.25rem' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.35rem' }}>
                   <label className="form-label" style={{ margin: 0, fontWeight: 600 }}>Category <span style={{ color: 'var(--color-danger)' }}>*</span></label>
                   <button
                     type="button"
                     className="btn btn-secondary btn-small"
                     onClick={() => {
-                      setCategoryForm({ name: '', type: 'MENU' });
+                      const initialType = dishModalCatFilter === 'LIVE_STATION' ? 'LIVE_STATION' : 'MENU';
+                      setCategoryForm({ name: '', type: initialType });
                       setCategoryFormError('');
                       setIsAddCategoryModalOpen(true);
                     }}
                     style={{ padding: '0.2rem 0.55rem', fontSize: '0.76rem', display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}
                   >
                     <Plus size={13} /> Create New Category
+                  </button>
+                </div>
+
+                {/* Filter pills: All, Main Food Items, Live Counters */}
+                <div style={{ display: 'flex', gap: '0.4rem', marginBottom: '0.45rem', flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className={`btn btn-small ${dishModalCatFilter === 'ALL' ? 'btn-primary' : 'btn-secondary'}`}
+                    style={{ fontSize: '0.72rem', padding: '0.2rem 0.55rem', borderRadius: '14px' }}
+                    onClick={() => setDishModalCatFilter('ALL')}
+                  >
+                    All Categories ({allAvailableDishCategories.length})
+                  </button>
+                  <button
+                    type="button"
+                    className={`btn btn-small ${dishModalCatFilter === 'MENU' ? 'btn-primary' : 'btn-secondary'}`}
+                    style={{ fontSize: '0.72rem', padding: '0.2rem 0.55rem', borderRadius: '14px' }}
+                    onClick={() => setDishModalCatFilter('MENU')}
+                  >
+                    🍽️ Main Food Items ({mainFoodCategories.length})
+                  </button>
+                  <button
+                    type="button"
+                    className={`btn btn-small ${dishModalCatFilter === 'LIVE_STATION' ? 'btn-primary' : 'btn-secondary'}`}
+                    style={{ fontSize: '0.72rem', padding: '0.2rem 0.55rem', borderRadius: '14px' }}
+                    onClick={() => setDishModalCatFilter('LIVE_STATION')}
+                  >
+                    ⚡ Live Counters ({liveCounterCategories.length})
                   </button>
                 </div>
 
@@ -2559,7 +2663,8 @@ const AuthSetup = () => {
                     value={dishForm.category}
                     onChange={e => {
                       if (e.target.value === '__CREATE_NEW__') {
-                        setCategoryForm({ name: '', type: 'MENU' });
+                        const initialType = dishModalCatFilter === 'LIVE_STATION' ? 'LIVE_STATION' : 'MENU';
+                        setCategoryForm({ name: '', type: initialType });
                         setCategoryFormError('');
                         setIsAddCategoryModalOpen(true);
                       } else {
@@ -2568,17 +2673,141 @@ const AuthSetup = () => {
                       }
                     }}
                   >
-                    <option value="">-- Select Category --</option>
-                    {allAvailableDishCategories.map(cat => (
-                      <option key={cat} value={cat}>{cat}</option>
-                    ))}
+                    <option value="">
+                      {dishModalCatFilter === 'LIVE_STATION'
+                        ? '-- Select Live Counter Category --'
+                        : dishModalCatFilter === 'MENU'
+                          ? '-- Select Main Food Category --'
+                          : '-- Select Category (Main Food or Live Counter) --'}
+                    </option>
+
+                    {/* When ALL is selected, show both groups cleanly with optgroups */}
+                    {dishModalCatFilter === 'ALL' && (
+                      <>
+                        <optgroup label={`🍽️ Main Food Items (${mainFoodCategories.length})`}>
+                          {mainFoodCategories.map(cat => (
+                            <option key={`m_${cat}`} value={cat}>{cat}</option>
+                          ))}
+                        </optgroup>
+                        <optgroup label={`⚡ Live Counters (${liveCounterCategories.length})`}>
+                          {liveCounterCategories.map(cat => (
+                            <option key={`l_${cat}`} value={cat}>{cat}</option>
+                          ))}
+                        </optgroup>
+                        {otherDishCategories.length > 0 && (
+                          <optgroup label={`📁 Other Existing Categories (${otherDishCategories.length})`}>
+                            {otherDishCategories.map(cat => (
+                              <option key={`o_${cat}`} value={cat}>{cat}</option>
+                            ))}
+                          </optgroup>
+                        )}
+                      </>
+                    )}
+
+                    {/* When MENU is selected, show only main food categories */}
+                    {dishModalCatFilter === 'MENU' && (
+                      <>
+                        <optgroup label={`🍽️ Main Food Items (${mainFoodCategories.length})`}>
+                          {mainFoodCategories.map(cat => (
+                            <option key={`m_${cat}`} value={cat}>{cat}</option>
+                          ))}
+                        </optgroup>
+                        {dishForm.category && !mainFoodCategories.includes(dishForm.category) && (
+                          <optgroup label="Currently Selected Category">
+                            <option value={dishForm.category}>{dishForm.category}</option>
+                          </optgroup>
+                        )}
+                      </>
+                    )}
+
+                    {/* When LIVE_STATION is selected, show only live counter categories */}
+                    {dishModalCatFilter === 'LIVE_STATION' && (
+                      <>
+                        <optgroup label={`⚡ Live Counters (${liveCounterCategories.length})`}>
+                          {liveCounterCategories.map(cat => (
+                            <option key={`l_${cat}`} value={cat}>{cat}</option>
+                          ))}
+                        </optgroup>
+                        {dishForm.category && !liveCounterCategories.includes(dishForm.category) && (
+                          <optgroup label="Currently Selected Category">
+                            <option value={dishForm.category}>{dishForm.category}</option>
+                          </optgroup>
+                        )}
+                      </>
+                    )}
+
+                    {dishForm.category && !allAvailableDishCategories.includes(dishForm.category) && (
+                      <option value={dishForm.category}>{dishForm.category}</option>
+                    )}
                     <option value="__CREATE_NEW__" style={{ fontWeight: 700, color: 'var(--color-primary)' }}>
                       ➕ Create New Category...
                     </option>
                   </select>
                 </div>
+
+                {/* Selected Category Classification Badge */}
+                {dishForm.category && (
+                  <div style={{ marginTop: '0.4rem', display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                    <span style={{ fontSize: '0.73rem', color: 'var(--text-secondary)' }}>Classification:</span>
+                    {liveCounterCategories.some(c => c.toLowerCase() === dishForm.category.toLowerCase()) ? (
+                      <span
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '0.3rem',
+                          padding: '0.15rem 0.5rem',
+                          borderRadius: '12px',
+                          fontSize: '0.74rem',
+                          fontWeight: 700,
+                          background: 'rgba(234, 88, 12, 0.12)',
+                          color: '#ea580c',
+                          border: '1px solid rgba(234, 88, 12, 0.3)'
+                        }}
+                      >
+                        ⚡ Live Counter Category
+                      </span>
+                    ) : mainFoodCategories.some(c => c.toLowerCase() === dishForm.category.toLowerCase()) ? (
+                      <span
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '0.3rem',
+                          padding: '0.15rem 0.5rem',
+                          borderRadius: '12px',
+                          fontSize: '0.74rem',
+                          fontWeight: 700,
+                          background: 'rgba(30, 58, 138, 0.1)',
+                          color: '#1e3a8a',
+                          border: '1px solid rgba(30, 58, 138, 0.25)'
+                        }}
+                      >
+                        🍽️ Main Food Item Category
+                      </span>
+                    ) : (
+                      <span
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '0.3rem',
+                          padding: '0.15rem 0.5rem',
+                          borderRadius: '12px',
+                          fontSize: '0.74rem',
+                          fontWeight: 700,
+                          background: 'var(--bg-secondary)',
+                          color: 'var(--text-primary)',
+                          border: '1px solid var(--border-color)'
+                        }}
+                      >
+                        📁 Custom Category
+                      </span>
+                    )}
+                  </div>
+                )}
+
                 {dishFormErrors.category && (
-                  <span style={{ fontSize: '0.74rem', color: 'var(--color-danger)', fontWeight: 600 }}>{dishFormErrors.category}</span>
+                  <span style={{ fontSize: '0.74rem', color: 'var(--color-danger)', fontWeight: 600, display: 'block', marginTop: '0.2rem' }}>
+                    {dishFormErrors.category}
+                  </span>
                 )}
               </div>
 
@@ -2611,7 +2840,7 @@ const AuthSetup = () => {
               <div>
                 <label className="form-label" style={{ fontWeight: 600 }}>Dietary Specifications</label>
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.45rem', marginTop: '0.2rem' }}>
-                  {['Vegetarian', 'Vegan', 'Gluten-Free', 'Jain', 'Nut-Free', 'Special Signature'].map(diet => {
+                  {['Vegetarian', 'Vegan', 'Gluten-Free', 'Jain', 'Nut-Free', 'Live Counter', 'Special Signature'].map(diet => {
                     const active = (dishForm.dietary || []).includes(diet);
                     return (
                       <button
