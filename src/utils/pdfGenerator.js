@@ -1,6 +1,7 @@
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { menuTemplateAssets } from '../assets/menuTemplateAssets.js';
+import { sortMenuDishes, getOrderedMenuSections, resolveDishObjects } from './menuOrdering.js';
 
 // Cross-environment helper for jspdf-autotable in ESM/Vite
 const renderTable = (doc, options) => {
@@ -1775,36 +1776,19 @@ export const generateVectorOccasionMenuPdf = (event, subFunction, companyProfile
     doc.circle(pw / 2, y, 2.5, 'F');
     y += 7;
 
-    // 3. Resolve and group dishes
+    // 3. Resolve and group dishes with Master Menu Hierarchy Engine
     const rawItemIds = Array.isArray(sub?.menuItems) ? sub.menuItems : [];
-    const menuDishIds = rawItemIds.map(item => (typeof item === 'object' && item !== null ? (item.dishId || item.id) : item));
+    const selectedDishes = resolveDishObjects(rawItemIds, dishesList);
 
-    let selectedDishes = dishesList.filter(d => menuDishIds.includes(d.id));
-    if (selectedDishes.length === 0 && rawItemIds.length > 0) {
-      selectedDishes = rawItemIds.filter(item => typeof item === 'object' && item !== null && item.name);
-    }
-
-    const rawCategories = Array.from(new Set(selectedDishes.map(d => d.category).filter(Boolean)));
-    const uniqueCategories = rawCategories.sort((a, b) => {
-      const idxA = getDiningOrderIdx(a);
-      const idxB = getDiningOrderIdx(b);
-      if (idxA !== idxB) return idxA - idxB;
-      return a.localeCompare(b);
-    });
-
-    const grouped = {};
-    uniqueCategories.forEach(cat => {
-      const matches = selectedDishes
-        .filter(d => (d.category || '').toLowerCase() === cat.toLowerCase())
-        .sort((a, b) => (a.name || '').localeCompare(b.name || ''));
-      if (matches.length > 0) {
-        grouped[cat] = matches;
-      }
+    const { sections } = getOrderedMenuSections(selectedDishes, {
+      categoryOrder: sub?.categoryOrder,
+      dishOrder: sub?.dishOrder || rawItemIds
     });
 
     // 4. Render categories and items in 2 columns
-    uniqueCategories.forEach(cat => {
-      const items = grouped[cat];
+    sections.forEach(sec => {
+      const cat = sec.category;
+      const items = sec.items;
       if (!items || items.length === 0) return;
 
       if (y > ph - 35) {
@@ -1818,7 +1802,7 @@ export const generateVectorOccasionMenuPdf = (event, subFunction, companyProfile
       doc.setTextColor(255, 255, 255);
       doc.setFont('helvetica', 'bold');
       doc.setFontSize(9.5);
-      doc.text(cat.toUpperCase(), pw / 2, y + 5, { align: 'center' });
+      doc.text(cat, pw / 2, y + 5, { align: 'center' });
       y += 11;
 
       const col1X = 22;
@@ -1842,11 +1826,12 @@ export const generateVectorOccasionMenuPdf = (event, subFunction, companyProfile
         doc.setFontSize(9);
         doc.text(dish.name, curX + 3.5, y);
 
-        if (dish.type) {
+        if (dish.type || (dish.dietary && dish.dietary.includes('Special Signature'))) {
+          const typeLabel = dish.type || 'Signature';
           doc.setFont('helvetica', 'italic');
           doc.setFontSize(7.5);
-          doc.setTextColor(100, 100, 100);
-          doc.text(`(${dish.type})`, curX + 3.5 + doc.getTextWidth(dish.name) + 2, y);
+          doc.setTextColor(156, 21, 25);
+          doc.text(`(${typeLabel})`, curX + 3.5 + doc.getTextWidth(dish.name) + 2, y);
         }
 
         if (isCol2 || idx === items.length - 1) {
@@ -2125,26 +2110,14 @@ export const generateExecutiveMenuPdf = (event, subFunction, companyProfile, dis
   // Sort all sessions in strict chronological order
   subList = sortSubFunctionsChronologically(subList, event?.date);
 
-  // Helper to build dishes for a sub-function
+  // Helper to build dishes for a sub-function using Master Menu Hierarchy Engine
   const resolveSubDishes = (sub) => {
     const rawItemIds = Array.isArray(sub?.menuItems) ? sub.menuItems : [];
-    const menuDishIds = rawItemIds.map(item => (typeof item === 'object' && item !== null ? (item.dishId || item.id) : item));
-
-    let resolved = [];
-    menuDishIds.forEach(id => {
-      const found = dishesList.find(d => String(d.id) === String(id));
-      if (found) resolved.push(found);
+    const resolved = resolveDishObjects(rawItemIds, dishesList);
+    return sortMenuDishes(resolved, {
+      categoryOrder: sub?.categoryOrder,
+      dishOrder: sub?.dishOrder || rawItemIds
     });
-
-    if (resolved.length === 0 && rawItemIds.length > 0) {
-      rawItemIds.forEach(item => {
-        if (typeof item === 'object' && item !== null && item.name) {
-          resolved.push(item);
-        }
-      });
-    }
-
-    return resolved.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
   };
 
   // PAGE 1 HEADER
@@ -2252,18 +2225,21 @@ export const generateExecutiveMenuPdf = (event, subFunction, companyProfile, dis
     dishes.forEach((d) => {
       checkPageBreak(8);
 
-      const dCat = (d.category || '').toUpperCase();
-      const isSpecialCat = dCat.includes('CONTINENTAL') || dCat.includes('FINGER') || dCat.includes('CHAAT') || dCat.includes('CHAT') || dCat.includes('STARTER');
+      const dCat = (d.category || 'Special Items').toUpperCase();
 
-      if (isSpecialCat && dCat !== currentCategory) {
+      if (dCat !== currentCategory) {
         currentCategory = dCat;
         checkPageBreak(12);
-        currentY += 2;
+        currentY += 2.5;
         doc.setFont('times', 'bold');
-        doc.setFontSize(10);
+        doc.setFontSize(10.5);
         doc.setTextColor(...navyColor);
         doc.text(currentCategory, 24, currentY);
-        currentY += 5.5;
+        const catWidth = doc.getTextWidth(currentCategory);
+        doc.setDrawColor(...goldColor);
+        doc.setLineWidth(0.3);
+        doc.line(24, currentY + 1.2, 24 + catWidth, currentY + 1.2);
+        currentY += 6.0;
       }
 
       // Dish number
@@ -2281,6 +2257,13 @@ export const generateExecutiveMenuPdf = (event, subFunction, companyProfile, dis
         }
       }
       doc.text(dName, 36, currentY);
+
+      if (d.dietary && d.dietary.includes('Special Signature')) {
+        doc.setFont('times', 'italic');
+        doc.setFontSize(8);
+        doc.setTextColor(...redColor);
+        doc.text('(Signature)', 36 + doc.getTextWidth(dName) + 2.5, currentY);
+      }
 
       sessionCounter++;
       currentY += 5.5;
@@ -2490,44 +2473,25 @@ export const generateGoldMenuPdf = (event, subFunction, companyProfile, dishesLi
     return String(category).toUpperCase();
   };
 
-  // Helper to build sections with rich dish items
+  // Helper to build sections with rich dish items using Master Menu Hierarchy Engine
   const buildMenuSections = (sub) => {
     const rawItemIds = Array.isArray(sub?.menuItems) ? sub.menuItems : [];
-    const menuDishIds = rawItemIds.map(item => (typeof item === 'object' && item !== null ? (item.dishId || item.id) : item));
+    const resolved = resolveDishObjects(rawItemIds, dishesList);
 
-    let resolved = [];
-    menuDishIds.forEach(id => {
-      const found = dishesList.find(d => String(d.id) === String(id));
-      if (found) resolved.push(found);
+    const { sections: orderedSections } = getOrderedMenuSections(resolved, {
+      categoryOrder: sub?.categoryOrder,
+      dishOrder: sub?.dishOrder || rawItemIds
     });
 
-    if (resolved.length === 0 && rawItemIds.length > 0) {
-      rawItemIds.forEach(item => {
-        if (typeof item === 'object' && item !== null && item.name) {
-          resolved.push(item);
-        }
-      });
-    }
-
-    const allDishes = [...resolved].sort((a, b) => (a.name || '').localeCompare(b.name || ''));
-
-    const sectionMap = new Map();
-    allDishes.forEach(d => {
-      const header = getSectionHeader(d.category);
-      if (!sectionMap.has(header)) sectionMap.set(header, []);
-      sectionMap.get(header).push({
+    return orderedSections.map(sec => ({
+      category: sec.category,
+      items: sec.items.map(d => ({
         name: (d.name || '').toUpperCase(),
         description: d.description || d.desc || '',
         instructions: d.instructions || d.specialInstructions || '',
         price: d.price || null
-      });
-    });
-
-    const sections = [];
-    sectionMap.forEach((items, header) => {
-      sections.push({ category: header, items });
-    });
-    return sections;
+      }))
+    }));
   };
 
   // PAGES 2..N: INNER FESTIVE MENU WITH LARGER FONTS & DYNAMIC PAGINATION
@@ -3142,43 +3106,20 @@ export const generateOccasionMenuPdf = (event, subFunction, companyProfile, temp
     return String(category).toUpperCase();
   };
 
-  // Helper to group dishes into display sections
+  // Helper to group dishes into display sections using Master Menu Hierarchy Engine
   const buildMenuSections = (sub) => {
     const rawItemIds = Array.isArray(sub?.menuItems) ? sub.menuItems : [];
-    const menuDishIds = rawItemIds.map(item => (typeof item === 'object' && item !== null ? (item.dishId || item.id) : item));
+    const resolved = resolveDishObjects(rawItemIds, dishesList);
 
-    let resolved = [];
-    menuDishIds.forEach(id => {
-      const found = dishesList.find(d => String(d.id) === String(id));
-      if (found) resolved.push(found);
+    const { sections: orderedSections } = getOrderedMenuSections(resolved, {
+      categoryOrder: sub?.categoryOrder,
+      dishOrder: sub?.dishOrder || rawItemIds
     });
 
-    if (resolved.length === 0 && rawItemIds.length > 0) {
-      rawItemIds.forEach(item => {
-        if (typeof item === 'object' && item !== null && item.name) {
-          resolved.push(item);
-        }
-      });
-    }
-
-    const allDishes = [...resolved].sort((a, b) => (a.name || '').localeCompare(b.name || ''));
-
-    // Group into sections by mapped category
-    const sectionMap = new Map();
-    allDishes.forEach(d => {
-      const header = getSectionHeader(d.category);
-      if (!sectionMap.has(header)) {
-        sectionMap.set(header, []);
-      }
-      sectionMap.get(header).push((d.name || '').toUpperCase());
-    });
-
-    const sections = [];
-    sectionMap.forEach((items, header) => {
-      sections.push({ category: header, items });
-    });
-
-    return sections;
+    return orderedSections.map(sec => ({
+      category: sec.category,
+      items: sec.items.map(d => (d.name || '').toUpperCase())
+    }));
   };
 
   const centerX = 94.0; // Exact center of table item section
