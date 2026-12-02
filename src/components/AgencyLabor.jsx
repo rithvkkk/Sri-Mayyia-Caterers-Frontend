@@ -1,5 +1,6 @@
 import React, { useContext, useState } from 'react';
 import { AppContext } from '../context/AppContext';
+import { generateEventLaborRosterPdf, downloadPdfBlob } from '../utils/pdfGenerator';
 import {
   Users,
   UserCheck,
@@ -848,6 +849,72 @@ const AgencyLabor = () => {
     } catch (err) {
       setRosterError(err.message || 'Failed to allocate workers.');
     }
+  };
+
+  const buildEnrichedEventAllocations = () => {
+    if (!currentEvent) return [];
+    return (currentEvent.laborAllocations || []).map(alloc => {
+      const workerObj = alloc.workerId ? labourWorkers.find(w => w.id === alloc.workerId) : null;
+      const agencyObj = alloc.agencyId ? agencies.find(a => a.id === alloc.agencyId) : null;
+      const countVal = Number(alloc.count) || 1;
+      const shiftsVal = Number(alloc.shifts) || 1;
+      const derivedRate = alloc.ratePerShift !== undefined && alloc.ratePerShift !== null && Number(alloc.ratePerShift) !== 0
+        ? Number(alloc.ratePerShift)
+        : Math.round(((Number(alloc.totalPayout) || 0) / Math.max(1, countVal * shiftsVal)) * 100) / 100;
+      const attStatus = getAllocationAttendanceStatus(alloc, currentEvent.id);
+      return {
+        ...alloc,
+        count: countVal,
+        shifts: shiftsVal,
+        ratePerShift: derivedRate,
+        workerPhone: workerObj?.phone || '',
+        agencyName: agencyObj?.name || 'Agency Pool',
+        attStatus
+      };
+    });
+  };
+
+  const handleDownloadEventLabourPdf = () => {
+    if (!currentEvent) return;
+    const enriched = buildEnrichedEventAllocations();
+    const res = generateEventLaborRosterPdf(currentEvent, enriched, companyProfile);
+    if (res?.blob) {
+      downloadPdfBlob(res.blob, res.filename);
+    }
+  };
+
+  const handleDownloadEventLabourCsv = () => {
+    if (!currentEvent) return;
+    const enriched = buildEnrichedEventAllocations();
+    const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const headers = [
+      'Event ID', 'Event Date', 'Worker / Pool Name', 'Worker ID', 'Category',
+      'Contact No', 'Staffing Role', 'Shift Date', 'Shift Name', 'Headcount',
+      'Shifts', 'Rate Per Shift (INR)', 'Total Wage (INR)', 'Attendance Status', 'Audit Status'
+    ];
+    const csvRows = [headers.map(esc).join(',')];
+    enriched.forEach(row => {
+      csvRows.push([
+        currentEvent.id || '',
+        currentEvent.date || '',
+        row.workerId ? (row.workerName || 'Worker') : `${row.agencyName} (Legacy)`,
+        row.workerId || 'Agency Pool',
+        row.labourCategory || row.laborType || '',
+        row.workerPhone || '',
+        row.laborType || '',
+        row.shiftDate || currentEvent.date || '',
+        row.shiftName || 'Full Day',
+        row.count,
+        row.shifts,
+        row.ratePerShift,
+        Number(row.totalPayout) || 0,
+        row.attStatus || 'Pending',
+        row.status || 'Pending'
+      ].map(esc).join(','));
+    });
+    const safeEventId = String(currentEvent.id || 'Event').replace(/[^a-zA-Z0-9_-]/g, '_');
+    const blob = new Blob([csvRows.join('\n')], { type: 'text/csv;charset=utf-8;' });
+    downloadPdfBlob(blob, `Labour_Roster_${safeEventId}.csv`);
   };
 
   const handleSaveEditedAllocation = async (e) => {
@@ -2015,16 +2082,40 @@ const AgencyLabor = () => {
                   <h3 style={{ fontSize: '1.1rem', margin: 0 }}>
                     Allocated Workers & Shift Segments for {currentEvent.id} ({(currentEvent.laborAllocations || []).length})
                   </h3>
-                  {hasWriteAccess && (currentEvent.laborAllocations || []).some(a => a.workerId && a.status !== 'Cancelled') && (
-                    <button
-                      type="button"
-                      className="btn btn-secondary btn-small"
-                      onClick={handleMarkAllAllocatedAttendance}
-                      style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', fontSize: '0.78rem' }}
-                    >
-                      <CheckCircle2 size={14} /> Log Present Attendance for Event Team
-                    </button>
-                  )}
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                    {(currentEvent.laborAllocations || []).length > 0 && (
+                      <>
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-small"
+                          onClick={handleDownloadEventLabourPdf}
+                          style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', fontSize: '0.78rem' }}
+                          title={`Download Allocated Labours PDF for ${currentEvent.id}`}
+                        >
+                          <Download size={14} /> Download Labours PDF
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-small"
+                          onClick={handleDownloadEventLabourCsv}
+                          style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', fontSize: '0.78rem' }}
+                          title={`Export Allocated Labours CSV for ${currentEvent.id}`}
+                        >
+                          <FileSpreadsheet size={14} /> Export CSV
+                        </button>
+                      </>
+                    )}
+                    {hasWriteAccess && (currentEvent.laborAllocations || []).some(a => a.workerId && a.status !== 'Cancelled') && (
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-small"
+                        onClick={handleMarkAllAllocatedAttendance}
+                        style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', fontSize: '0.78rem' }}
+                      >
+                        <CheckCircle2 size={14} /> Log Present Attendance for Event Team
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 <div className="table-container">

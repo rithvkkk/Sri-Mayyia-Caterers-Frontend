@@ -3863,6 +3863,236 @@ export const generateGatePassPdf = (event, gatePassData, companyProfile) => {
 };
 
 /**
+ * Generate Branded Event Labour Allocation Roster PDF for a Specific Event
+ * Supports direct Worker Directory allocations and legacy Agency allocations.
+ * Returns { blobUrl, blob, filename, doc }
+ */
+export const generateEventLaborRosterPdf = (event, allocations = [], companyProfile = {}) => {
+  const ev = event || {};
+  const cp = companyProfile || {};
+  const list = Array.isArray(allocations) ? allocations : [];
+  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+  const pw = doc.internal.pageSize.width;
+  const ph = doc.internal.pageSize.height;
+
+  const primaryColor = [156, 21, 25];
+  const accentColor = [210, 172, 103];
+
+  const cpName = (cp.name || 'K R ANANTH MAYIA CATERERS').toUpperCase();
+  const cpPhone = cp.phone || '+91 90191 64761';
+  const cpAddr = cp.address || '#39/2, C2 Govardhanagiri, Kalyani Gardens, BSK 1st Stage, Bengaluru - 560 050';
+  const cpGstin = cp.gstin || '';
+
+  // Header Banner
+  doc.setFillColor(...primaryColor);
+  doc.rect(0, 0, pw, 36, 'F');
+
+  doc.setTextColor(255, 255, 255);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(14);
+  doc.splitTextToSize(cpName, 118).slice(0, 1).forEach(ln => {
+    doc.text(ln, 14, 13);
+  });
+
+  doc.setFontSize(8);
+  doc.setFont('helvetica', 'normal');
+  let headerY = 19.5;
+  doc.splitTextToSize(`Phone: ${cpPhone} | ${cpAddr}`, 118).slice(0, 2).forEach(ln => {
+    doc.text(ln, 14, headerY);
+    headerY += 4.2;
+  });
+  if (cpGstin) {
+    doc.setFont('helvetica', 'bold');
+    doc.text(`GSTIN: ${cpGstin}`, 14, Math.max(30.5, headerY + 1));
+  }
+
+  // Right Badge
+  doc.setFillColor(...accentColor);
+  doc.rect(138, 9, 58, 18, 'F');
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(9.5);
+  doc.setTextColor(20, 20, 20);
+  doc.text('EVENT LABOUR ROSTER', 167, 16, { align: 'center' });
+  doc.setFontSize(8);
+  doc.text(`EVENT: ${ev.id || 'N/A'}`, 167, 22.5, { align: 'center' });
+
+  // Event & Totals Summary Card
+  const clientName = ev.customer?.name || ev.clientName || 'Valued Client';
+  const eventTitle = ev.name || ev.eventType || 'Catering Event';
+  const eventDate = ev.date || ev.eventDate || 'N/A';
+  const eventVenue = ev.venue || ev.location || 'Venue TBD';
+  const totalHeadcount = list.reduce((sum, a) => sum + (Number(a.count) || 1), 0);
+  const totalShifts = list.reduce((sum, a) => sum + ((Number(a.count) || 1) * (Number(a.shifts) || 1)), 0);
+  const totalWage = list.reduce((sum, a) => sum + (Number(a.totalPayout) || 0), 0);
+
+  doc.setFillColor(250, 246, 238);
+  doc.setDrawColor(210, 180, 130);
+  doc.setLineWidth(0.35);
+  doc.roundedRect(14, 41, 182, 24, 1.5, 1.5, 'FD');
+
+  doc.setFontSize(8.2);
+  doc.setTextColor(...primaryColor);
+  doc.setFont('helvetica', 'bold');
+  doc.text('Event Ref:', 18, 47);
+  doc.text('Client:', 18, 53);
+  doc.text('Venue:', 18, 59);
+
+  doc.setTextColor(30, 30, 30);
+  doc.setFont('helvetica', 'normal');
+  doc.text(`${ev.id || 'N/A'} - ${eventTitle}`.slice(0, 52), 38, 47);
+  doc.text(`${clientName} (${ev.guests || ev.guestCount || 0} Pax)`.slice(0, 52), 38, 53);
+  doc.text(String(eventVenue).slice(0, 56), 38, 59);
+
+  doc.setTextColor(...primaryColor);
+  doc.setFont('helvetica', 'bold');
+  doc.text('Event Date:', 132, 47);
+  doc.text('Team Size:', 132, 53);
+  doc.text('Total Wage:', 132, 59);
+
+  doc.setTextColor(30, 30, 30);
+  doc.setFont('helvetica', 'normal');
+  doc.text(String(eventDate), 156, 47);
+  doc.text(`${totalHeadcount} Staff / ${totalShifts} Shifts`, 156, 53);
+  doc.setFont('helvetica', 'bold');
+  doc.text(`Rs. ${totalWage.toLocaleString('en-IN')}`, 156, 59);
+
+  const formatAmt = (val) => `Rs. ${Number(val || 0).toLocaleString('en-IN')}`;
+  const rows = list.map((alloc, idx) => {
+    const countVal = Number(alloc.count) || 1;
+    const shiftsVal = Number(alloc.shifts) || 1;
+    const derivedRate = alloc.ratePerShift !== undefined && alloc.ratePerShift !== null && Number(alloc.ratePerShift) !== 0
+      ? Number(alloc.ratePerShift)
+      : Math.round(((Number(alloc.totalPayout) || 0) / Math.max(1, countVal * shiftsVal)) * 100) / 100;
+    const displayName = alloc.workerId
+      ? `${alloc.workerName || 'Worker'}${alloc.workerPhone ? `\n${alloc.workerPhone}` : ''}`
+      : `${alloc.agencyName || 'Agency Pool'}\n(Legacy)`;
+    const roleShift = `${alloc.laborType || alloc.labourCategory || 'Staff'}\n${alloc.shiftDate || eventDate} (${alloc.shiftName || 'Full Day'})`;
+    const att = alloc.attStatus || alloc.attendanceStatus || 'Pending';
+    const audit = alloc.status || 'Pending';
+
+    return [
+      idx + 1,
+      displayName,
+      alloc.workerId || 'Agency',
+      roleShift,
+      countVal,
+      shiftsVal,
+      formatAmt(derivedRate),
+      formatAmt(alloc.totalPayout),
+      `${att}\n(${audit})`
+    ];
+  });
+
+  if (rows.length === 0) {
+    rows.push(['-', 'No workers allocated for this event yet', '-', '-', 0, 0, 'Rs. 0', 'Rs. 0', '-']);
+  } else {
+    rows.push([
+      '',
+      { content: `TOTAL (${list.length} Assignments)`, styles: { fontStyle: 'bold', halign: 'left', fillColor: [248, 240, 240] } },
+      { content: '', styles: { fillColor: [248, 240, 240] } },
+      { content: '', styles: { fillColor: [248, 240, 240] } },
+      { content: String(totalHeadcount), styles: { fontStyle: 'bold', halign: 'center', fillColor: [248, 240, 240] } },
+      { content: String(totalShifts), styles: { fontStyle: 'bold', halign: 'center', fillColor: [248, 240, 240] } },
+      { content: '', styles: { fillColor: [248, 240, 240] } },
+      { content: formatAmt(totalWage), styles: { fontStyle: 'bold', halign: 'right', fillColor: [248, 240, 240] } },
+      { content: '', styles: { fillColor: [248, 240, 240] } }
+    ]);
+  }
+
+  renderTable(doc, {
+    startY: 70,
+    head: [['#', 'Worker / Pool', 'Worker ID', 'Role & Shift', 'Pax', 'Shifts', 'Rate', 'Total Wage', 'Status']],
+    body: rows,
+    theme: 'grid',
+    showHead: 'everyPage',
+    styles: {
+      font: 'helvetica',
+      fontSize: 7.5,
+      cellPadding: 1.8,
+      textColor: [25, 25, 25],
+      lineColor: [210, 210, 210],
+      lineWidth: 0.25,
+      overflow: 'linebreak'
+    },
+    headStyles: {
+      fillColor: primaryColor,
+      textColor: [255, 255, 255],
+      fontStyle: 'bold',
+      fontSize: 7.6,
+      halign: 'center'
+    },
+    alternateRowStyles: { fillColor: [252, 249, 244] },
+    margin: { left: 14, right: 14, top: 20, bottom: 22 },
+    columnStyles: {
+      0: { cellWidth: 7, halign: 'center' },
+      1: { cellWidth: 33, halign: 'left' },
+      2: { cellWidth: 30, halign: 'left' },
+      3: { cellWidth: 29, halign: 'left' },
+      4: { cellWidth: 11, halign: 'center' },
+      5: { cellWidth: 12, halign: 'center' },
+      6: { cellWidth: 18, halign: 'right' },
+      7: { cellWidth: 20, halign: 'right' },
+      8: { cellWidth: 19, halign: 'center' }
+    },
+    didDrawPage: (data) => {
+      if (data.pageNumber > 1) {
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(8.5);
+        doc.setTextColor(...primaryColor);
+        doc.text(`${cpName} - EVENT LABOUR ROSTER (CONTD.)`, 14, 13);
+        doc.text(`Event: ${ev.id || 'N/A'}`, 196, 13, { align: 'right' });
+        doc.setDrawColor(180, 145, 85);
+        doc.setLineWidth(0.3);
+        doc.line(14, 15.5, 196, 15.5);
+      }
+    }
+  });
+
+  let sigY = (doc.lastAutoTable?.finalY || doc.previousAutoTable?.finalY || 90) + 16;
+  if (sigY > ph - 30) {
+    doc.addPage();
+    sigY = 26;
+  }
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8);
+  doc.setTextColor(60, 60, 60);
+  doc.setDrawColor(130, 130, 130);
+  doc.text('SUPERVISOR SIGN', 14, sigY + 10);
+  doc.line(14, sigY + 5, 58, sigY + 5);
+  doc.text('ACCOUNTS VERIFIED', 83, sigY + 10);
+  doc.line(83, sigY + 5, 128, sigY + 5);
+  doc.text('AUTHORIZED SIGNATORY', 152, sigY + 10);
+  doc.line(152, sigY + 5, 196, sigY + 5);
+
+  const totalPages = doc.getNumberOfPages();
+  for (let p = 1; p <= totalPages; p++) {
+    doc.setPage(p);
+    doc.setDrawColor(220, 220, 220);
+    doc.line(14, ph - 15, 196, ph - 15);
+    doc.setFont('helvetica', 'italic');
+    doc.setFontSize(7.5);
+    doc.setTextColor(110, 110, 110);
+    doc.text(`${cp.name || 'K R Ananth Mayia Caterers'} - Event Workforce Allocation Sheet`, 14, ph - 9.5);
+    doc.text(`Page ${p} of ${totalPages}`, 196, ph - 9.5, { align: 'right' });
+  }
+
+  const safeEventId = String(ev.id || 'Event').replace(/[^a-zA-Z0-9_-]/g, '_');
+  const filename = `Labour_Roster_${safeEventId}.pdf`;
+  const blob = doc.output('blob');
+  let blobUrl = '';
+  try {
+    if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+      blobUrl = URL.createObjectURL(blob);
+    }
+  } catch (e) {
+    blobUrl = '';
+  }
+
+  return { blobUrl, blob, filename, doc };
+};
+
+/**
  * Universal PDF Print Utility
  * Compatible with Web Browsers, Desktop EXE (Electron/Tauri), and Mobile APK (Android WebViews)
  */
