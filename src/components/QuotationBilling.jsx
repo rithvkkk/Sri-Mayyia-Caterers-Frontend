@@ -489,33 +489,69 @@ const QuotationBilling = () => {
     }
   }
 
+  useEffect(() => {
+    setInvoicePreview(prev => {
+      if (prev?.blobUrl) {
+        try { URL.revokeObjectURL(prev.blobUrl); } catch (e) {}
+      }
+      return null;
+    });
+  }, [selectedEventId]);
+
+  const buildEffectiveEventForPdf = () => {
+    const resolvedVenue = resolveEventVenue(currentEvent, venues);
+    return {
+      ...currentEvent,
+      venue: resolvedVenue || currentEvent.venue || '',
+      venueName: resolvedVenue || currentEvent.venueName || '',
+      instructions: currentEvent.billing?.instructions || currentEvent.instructions || '',
+      billing: {
+        ...(currentEvent.billing || {}),
+        instructions: currentEvent.billing?.instructions || currentEvent.instructions || ''
+      }
+    };
+  };
+
   const handlePreviewInvoice = async (templateId = selectedInvoiceTemplate) => {
     if (!currentEvent) {
       alert('Please select an event before generating invoice.');
       return;
     }
+    setSelectedInvoiceTemplate(templateId);
     setIsGeneratingPdf(true);
     try {
-      const resolvedVenue = resolveEventVenue(currentEvent, venues);
-      const effectiveEvent = {
-        ...currentEvent,
-        venue: resolvedVenue || currentEvent.venue || '',
-        venueName: resolvedVenue || currentEvent.venueName || '',
-        instructions: currentEvent.billing?.instructions || currentEvent.instructions || '',
-        billing: {
-          ...(currentEvent.billing || {}),
-          instructions: currentEvent.billing?.instructions || currentEvent.instructions || ''
-        }
-      };
+      const effectiveEvent = buildEffectiveEventForPdf();
       const result = await calculatePdfReport(effectiveEvent, rawMaterialList, companyProfile, 'EN', 'invoice', true, templateId);
       if (result && result.blobUrl) {
-        setInvoicePreview(result);
+        setInvoicePreview({ ...result, templateId, eventId: currentEvent.id });
       } else {
         alert('Could not generate invoice preview.');
       }
     } catch (err) {
       console.error('Error previewing invoice:', err);
       alert('Failed to generate invoice preview: ' + (err?.message || 'Check event details'));
+    } finally {
+      setIsGeneratingPdf(false);
+    }
+  };
+
+  const handlePrintInvoice = async (templateId = selectedInvoiceTemplate) => {
+    if (!currentEvent) {
+      alert('Please select an event before printing.');
+      return;
+    }
+    setIsGeneratingPdf(true);
+    try {
+      const effectiveEvent = buildEffectiveEventForPdf();
+      const result = await calculatePdfReport(effectiveEvent, rawMaterialList, companyProfile, 'EN', 'invoice', true, templateId);
+      if (result && (result.blob || result.blobUrl)) {
+        printPdfBlob(result.blob || result.blobUrl);
+      } else {
+        alert('Could not prepare PDF for printing.');
+      }
+    } catch (err) {
+      console.error('Error printing PDF:', err);
+      alert('Failed to print PDF: ' + (err?.message || 'Check event details'));
     } finally {
       setIsGeneratingPdf(false);
     }
@@ -529,21 +565,13 @@ const QuotationBilling = () => {
     setIsGeneratingPdf(true);
     try {
       const isDataObj = previewResult && (previewResult.blob || previewResult.blobUrl);
-      const data = isDataObj ? previewResult : invoicePreview;
+      const data = isDataObj
+        ? previewResult
+        : (invoicePreview && invoicePreview.templateId === templateId && invoicePreview.eventId === currentEvent.id ? invoicePreview : null);
       if (data && (data.blob || data.blobUrl)) {
         downloadPdfBlob(data.blob || data.blobUrl, data.filename || `Invoice_${currentEvent?.id || 'doc'}.pdf`);
       } else {
-        const resolvedVenue = resolveEventVenue(currentEvent, venues);
-        const effectiveEvent = {
-          ...currentEvent,
-          venue: resolvedVenue || currentEvent.venue || '',
-          venueName: resolvedVenue || currentEvent.venueName || '',
-          instructions: currentEvent.billing?.instructions || currentEvent.instructions || '',
-          billing: {
-            ...(currentEvent.billing || {}),
-            instructions: currentEvent.billing?.instructions || currentEvent.instructions || ''
-          }
-        };
+        const effectiveEvent = buildEffectiveEventForPdf();
         const result = await calculatePdfReport(effectiveEvent, rawMaterialList, companyProfile, 'EN', 'invoice', true, templateId);
         if (result && (result.blob || result.blobUrl)) {
           downloadPdfBlob(result.blob || result.blobUrl, result.filename || `Invoice_${currentEvent.id}.pdf`);
@@ -1326,7 +1354,7 @@ const QuotationBilling = () => {
                 <span>Invoice Registry</span>
               </h2>
               
-              <div style={{ display: 'flex', gap: '0.35rem', alignItems: 'center' }}>
+              <div style={{ display: 'flex', gap: '0.35rem', alignItems: 'center', flexWrap: 'wrap' }}>
                 <button 
                   type="button"
                   className="btn btn-secondary btn-small"
@@ -1345,6 +1373,14 @@ const QuotationBilling = () => {
                   <Eye size={14} /> {isGeneratingPdf ? 'Processing...' : 'Preview'}
                 </button>
                 <button 
+                  className="btn btn-secondary btn-small" 
+                  onClick={() => handlePrintInvoice()} 
+                  disabled={isGeneratingPdf}
+                  style={{ fontSize: '0.75rem', padding: '0.35rem 0.65rem', display: 'flex', alignItems: 'center', gap: '0.3rem' }}
+                >
+                  <Printer size={14} /> Print
+                </button>
+                <button 
                   className="btn btn-primary btn-small" 
                   onClick={() => handleDownloadInvoice()} 
                   disabled={isGeneratingPdf}
@@ -1358,7 +1394,7 @@ const QuotationBilling = () => {
             {/* Bill Sheet */}
             <div style={{ border: '1px dashed var(--border-color)', borderRadius: '12px', padding: '1.25rem', background: 'rgba(255, 255, 255, 0.5)' }}>
               <div style={{ textAlign: 'center', marginBottom: '1.25rem', borderBottom: '1px solid var(--border-color)', paddingBottom: '1rem' }}>
-                <h3 style={{ fontSize: '1.2rem', fontWeight: 700 }} className="gradient-text">{companyProfile?.name || 'K R Ananth Mayia Catering'}</h3>
+                <h3 style={{ fontSize: '1.2rem', fontWeight: 700 }} className="gradient-text">{companyProfile?.name || 'K R Ananth Mayia Caterers'}</h3>
                 <p style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', margin: '0.2rem 0' }}>{companyProfile?.address || ''}</p>
                 <p style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', margin: 0 }}>GSTIN: {companyProfile?.gstin || 'N/A'}</p>
               </div>
@@ -1867,7 +1903,9 @@ const QuotationBilling = () => {
           >
             <div className="modal-header" style={{ padding: '1rem 1.25rem', borderBottom: '1px solid var(--border-color)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
               <div>
-                <h2 style={{ fontSize: '1.2rem', margin: 0, fontWeight: 700 }}>Tax Invoice Preview</h2>
+                <h2 style={{ fontSize: '1.2rem', margin: 0, fontWeight: 700 }}>
+                  {invoicePreview?.templateId === 'commercial_quotation' ? 'Commercial Quotation Preview' : 'Tax Invoice Preview'}
+                </h2>
                 <p style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', margin: '0.15rem 0 0' }}>{invoicePreview.filename}</p>
               </div>
               <button type="button" className="btn btn-secondary btn-small" onClick={closePreview}>
@@ -1989,6 +2027,18 @@ const QuotationBilling = () => {
                 style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.85rem' }}
               >
                 <Eye size={16} /> Preview Selected Template
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => {
+                  handlePrintInvoice(selectedInvoiceTemplate);
+                  setIsInvoicePdfModalOpen(false);
+                }}
+                disabled={isGeneratingPdf}
+                style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.85rem' }}
+              >
+                <Printer size={16} /> Print Selected Template
               </button>
               <button
                 type="button"

@@ -514,7 +514,13 @@ export const AppProvider = ({ children }) => {
         try { localStorage.setItem('cater_dishes', JSON.stringify(normalizedDishes)); } catch (e) {}
       }
       if (Array.isArray(lrList) && lrList.length > 0) {
-        setLaborRates(lrList);
+        const mergedRates = [...lrList];
+        initialLaborRates.forEach(defRate => {
+          if (!mergedRates.some(r => String(r.type || '').toLowerCase() === String(defRate.type || '').toLowerCase())) {
+            mergedRates.push(defRate);
+          }
+        });
+        setLaborRates(mergedRates);
       }
       if (Array.isArray(sList)) {
         const cleanSList = sList
@@ -1427,12 +1433,41 @@ export const AppProvider = ({ children }) => {
     await apiCall(`/vendor-categories/${id}`, { method: 'DELETE' });
   };
 
+  // Labor Rate Master Actions
+  const addLaborRate = async (lr) => {
+    const payload = { ...lr, id: lr.id || lr._id || ('l_' + Date.now()), rate: Number(lr.rate) || 0 };
+    setLaborRates(prev => [...prev, payload]);
+    const res = await apiCall('/labor-rates', { method: 'POST', body: JSON.stringify(payload) });
+    if (res) setLaborRates(prev => prev.map(r => (r.id || r._id) === payload.id ? res : r));
+    return payload;
+  };
+
+  const updateLaborRate = async (updated) => {
+    const targetId = updated.id || updated._id;
+    const clean = { ...updated, id: targetId, rate: Number(updated.rate) || 0 };
+    setLaborRates(prev => prev.map(r => (r.id || r._id) === targetId ? clean : r));
+    const res = await apiCall(`/labor-rates/${encodeURIComponent(targetId)}`, { method: 'PUT', body: JSON.stringify(clean) });
+    if (res) setLaborRates(prev => prev.map(r => (r.id || r._id) === targetId ? res : r));
+  };
+
+  const deleteLaborRate = async (id) => {
+    setLaborRates(prev => prev.filter(r => (r.id || r._id) !== id));
+    await apiCall(`/labor-rates/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  };
+
   // Labour Category Actions
   const addLabourCategory = async (cat) => {
     const payload = { ...cat, id: cat.id || ('lc_' + Date.now()) };
     setLabourCategories(prev => [...prev, payload]);
     const res = await apiCall('/labour-categories', { method: 'POST', body: JSON.stringify(payload) });
     if (res) setLabourCategories(prev => prev.map(c => c.id === payload.id ? res : c));
+    // Auto-create/sync master rate entry if defaultRate provided
+    if (cat.defaultRate !== undefined && Number(cat.defaultRate) > 0) {
+      const exists = laborRates.find(r => String(r.type || '').toLowerCase() === String(cat.name || '').trim().toLowerCase());
+      if (!exists) {
+        await addLaborRate({ type: cat.name.trim(), rate: Number(cat.defaultRate) });
+      }
+    }
     return payload;
   };
 
@@ -1447,10 +1482,33 @@ export const AppProvider = ({ children }) => {
     await apiCall(`/labour-categories/${id}`, { method: 'DELETE' });
   };
 
+  const applyAttendanceToEventAllocations = (logs) => {
+    if (!Array.isArray(logs) || logs.length === 0) return;
+    setEvents(prevEvents => (prevEvents || []).map(ev => {
+      const matchingLogs = logs.filter(l => l.eventId && String(l.eventId) === String(ev.id || ev._id));
+      if (matchingLogs.length === 0 || !Array.isArray(ev.laborAllocations)) return ev;
+      let changed = false;
+      const nextAllocs = ev.laborAllocations.map(alloc => {
+        if (!alloc.workerId) return alloc;
+        const matched = matchingLogs.find(l =>
+          String(l.workerId) === String(alloc.workerId) &&
+          (!alloc.shiftDate || !l.date || alloc.shiftDate === l.date)
+        );
+        if (matched && alloc.attendanceStatus !== matched.status) {
+          changed = true;
+          return { ...alloc, attendanceStatus: matched.status || 'Present' };
+        }
+        return alloc;
+      });
+      return changed ? { ...ev, laborAllocations: nextAllocs } : ev;
+    }));
+  };
+
   // Labour Attendance Actions
   const addLabourAttendance = async (log) => {
     const payload = { ...log, id: log.id || ('att_' + Date.now()) };
     setLabourAttendance(prev => [...prev, payload]);
+    applyAttendanceToEventAllocations([payload]);
     const res = await apiCall('/labour-attendance', { method: 'POST', body: JSON.stringify(payload) });
     if (res) setLabourAttendance(prev => prev.map(a => a.id === payload.id ? res : a));
     return payload;
@@ -1458,6 +1516,7 @@ export const AppProvider = ({ children }) => {
 
   const updateLabourAttendance = async (updated) => {
     setLabourAttendance(prev => prev.map(a => a.id === updated.id ? updated : a));
+    applyAttendanceToEventAllocations([updated]);
     const res = await apiCall(`/labour-attendance/${updated.id}`, { method: 'PUT', body: JSON.stringify(updated) });
     if (res) setLabourAttendance(prev => prev.map(a => a.id === updated.id ? res : a));
   };
@@ -1474,6 +1533,7 @@ export const AppProvider = ({ children }) => {
       id: r.id || `att_${Date.now()}_${idx}`
     }));
     setLabourAttendance(prev => [...prev, ...formatted]);
+    applyAttendanceToEventAllocations(formatted);
     const res = await apiCall('/labour-attendance/batch', {
       method: 'POST',
       body: JSON.stringify({ attendanceList: formatted })
@@ -1840,6 +1900,89 @@ export const AppProvider = ({ children }) => {
     return updatedEvent;
   };
 
+  const saveEventLaborAllocations = async (eventId, nextAllocations) => {
+    if (!eventId) throw new Error('Event ID is required');
+    const targetId = String(eventId);
+    const currentEv = events.find(e => String(e.id || e._id) === targetId);
+    if (!currentEv) throw new Error('Event not found');
+
+    // Duplicate prevention on same event + shiftDate + shiftName
+    const seenKeys = new Set();
+    for (const alloc of nextAllocations) {
+      if (alloc && alloc.workerId && alloc.status !== 'Cancelled') {
+        const key = `${alloc.workerId}__${alloc.shiftDate || currentEv.date || ''}__${String(alloc.shiftName || 'Full Day').trim().toLowerCase()}`;
+        if (seenKeys.has(key)) {
+          throw new Error(`Duplicate allocation blocked: ${alloc.workerName || alloc.workerId} is already assigned to this event and shift (${alloc.shiftName || 'Full Day'}).`);
+        }
+        seenKeys.add(key);
+      }
+    }
+
+    const updatedEvent = {
+      ...currentEv,
+      laborAllocations: nextAllocations
+    };
+    recalculateEventFinances(updatedEvent);
+
+    // Compute updated events list and sync worker availability statuses
+    const updatedEventsList = events.map(e => (String(e.id || e._id) === targetId) ? updatedEvent : e);
+    setEvents(updatedEventsList);
+    try {
+      const stored = JSON.parse(localStorage.getItem('cater_events') || '[]');
+      if (Array.isArray(stored)) {
+        localStorage.setItem('cater_events', JSON.stringify(stored.map(e => (String(e.id || e._id) === targetId) ? updatedEvent : e)));
+      }
+    } catch (e) {}
+
+    const allocatedWorkerIds = new Set();
+    updatedEventsList.forEach(ev => {
+      if (ev.status === 'Cancelled') return;
+      (ev.laborAllocations || []).forEach(a => {
+        if (a && a.workerId && a.status !== 'Cancelled') {
+          allocatedWorkerIds.add(String(a.workerId));
+        }
+      });
+    });
+
+    setLabourWorkers(prev => prev.map(w => {
+      const isLeaveOrInactive = w.status === 'On Leave' || w.status === 'Inactive';
+      return {
+        ...w,
+        allocationStatus: isLeaveOrInactive ? w.status : (allocatedWorkerIds.has(String(w.id || w._id)) ? 'Allocated' : 'Available')
+      };
+    }));
+
+    try {
+      const res = await apiCall(`/events/${encodeURIComponent(targetId)}/labor-allocations`, {
+        method: 'PUT',
+        body: JSON.stringify({ laborAllocations: nextAllocations }),
+        returnErrorResponse: true
+      });
+      if (res && !res.__httpError) {
+        setEvents(prev => prev.map(e => (String(e.id || e._id) === targetId) ? res : e));
+        return res;
+      }
+      if (res && res.__httpError) {
+        if (res.error && res.error.includes('Duplicate')) {
+          throw new Error(res.error);
+        }
+        const fallback = await apiCall(`/events/${encodeURIComponent(targetId)}`, {
+          method: 'PUT',
+          body: JSON.stringify(updatedEvent)
+        });
+        if (fallback) {
+          setEvents(prev => prev.map(e => (String(e.id || e._id) === targetId) ? fallback : e));
+          return fallback;
+        }
+      }
+    } catch (err) {
+      if (err?.message?.includes('Duplicate')) throw err;
+      console.warn('Labor allocation backend sync warning:', err);
+    }
+
+    return updatedEvent;
+  };
+
   const deleteEvent = async (id) => {
     if (!id) return false;
     const cleanId = String(id).trim();
@@ -2157,6 +2300,9 @@ export const AppProvider = ({ children }) => {
       deleteSupplier,
       laborRates,
       setLaborRates,
+      addLaborRate,
+      updateLaborRate,
+      deleteLaborRate,
       agencies,
       addAgency,
       updateAgency,
@@ -2206,6 +2352,7 @@ export const AppProvider = ({ children }) => {
       createEvent,
       updateEvent,
       savePaxDetails,
+      saveEventLaborAllocations,
       deleteEvent,
       deduplicateEvents,
       refreshEventTotals,

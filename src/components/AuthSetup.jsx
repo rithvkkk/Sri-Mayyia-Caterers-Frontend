@@ -53,7 +53,7 @@ const AuthSetup = () => {
   const [newMenuCat, setNewMenuCat] = useState({ name: '', code: '', type: 'MENU', description: '' });
   const [menuCategoryTypeFilter, setMenuCategoryTypeFilter] = useState('ALL'); // 'ALL' | 'MENU' | 'LIVE_STATION'
   const [newVendorCat, setNewVendorCat] = useState({ name: '', subCategories: '' });
-  const [newLabourCat, setNewLabourCat] = useState({ name: '' });
+  const [newLabourCat, setNewLabourCat] = useState({ name: '', defaultRate: '' });
 
   // Effective lists
   const effectiveVendorCategories = (vendorCategories && vendorCategories.length > 0) ? vendorCategories : initialVendorCategories;
@@ -2161,7 +2161,7 @@ const AuthSetup = () => {
               {/* Add category form */}
               <div style={{ background: 'rgba(255, 255, 255, 0.55)', padding: '1rem', borderRadius: '8px', border: '1px solid var(--border-color)', marginBottom: '1.25rem' }}>
                 <h3 style={{ fontSize: '0.9rem', marginBottom: '0.75rem', fontWeight: 700 }}>Add Labour Category</h3>
-                <div style={{ display: 'grid', gridTemplateColumns: '2fr auto', gap: '0.75rem', alignItems: 'flex-end', maxWidth: '500px' }}>
+                <div style={{ display: 'grid', gridTemplateColumns: '2fr 1.2fr auto', gap: '0.75rem', alignItems: 'flex-end', maxWidth: '640px' }}>
                   <div>
                     <label style={{ display: 'block', fontSize: '0.78rem', fontWeight: 600, marginBottom: '0.25rem' }}>Category Name</label>
                     <input
@@ -2170,6 +2170,18 @@ const AuthSetup = () => {
                       placeholder="e.g. Sweet Assistant"
                       value={newLabourCat.name}
                       onChange={e => setNewLabourCat({ ...newLabourCat, name: e.target.value })}
+                      style={{ padding: '0.45rem', fontSize: '0.85rem' }}
+                    />
+                  </div>
+                  <div>
+                    <label style={{ display: 'block', fontSize: '0.78rem', fontWeight: 600, marginBottom: '0.25rem' }}>Standard Shift Rate (₹)</label>
+                    <input
+                      type="number"
+                      min="0"
+                      className="form-input"
+                      placeholder="e.g. 1400"
+                      value={newLabourCat.defaultRate || ''}
+                      onChange={e => setNewLabourCat({ ...newLabourCat, defaultRate: e.target.value })}
                       style={{ padding: '0.45rem', fontSize: '0.85rem' }}
                     />
                   </div>
@@ -2183,9 +2195,10 @@ const AuthSetup = () => {
                       }
                       addLabourCategory({
                         name: newLabourCat.name.trim(),
+                        defaultRate: newLabourCat.defaultRate ? Number(newLabourCat.defaultRate) : undefined,
                         active: true
                       });
-                      setNewLabourCat({ name: '' });
+                      setNewLabourCat({ name: '', defaultRate: '' });
                     }}
                     style={{ padding: '0.45rem 1rem', display: 'inline-flex', alignItems: 'center', gap: '0.35rem', fontSize: '0.85rem', fontWeight: 600 }}
                   >

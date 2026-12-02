@@ -253,103 +253,195 @@ export const generateOfficialTaxInvoicePdf = (event, companyProfile, options = {
     format: 'a4'
   });
 
+  const maroonColor = [156, 21, 25];
+  const navyColor = [23, 55, 94];
+
+  const cpName = (cp.name || 'K R ANANTH MAYIA CATERERS').toUpperCase();
+  const cpGstin = cp.gstin || '29ACUPA7565Q1ZI';
+  const cpPhone = cp.phone || '+91 90191 64761 / +91 80 2660 3267';
+  const cpEmail = cp.email || 'info@krananthmayiacaterers.com';
+  const cpWebsite = cp.website || 'www.krananthmayiacaterers.com';
+  const cpCorpAddress = cp.address || '#39/2, C2 Govardhanagiri, Kalyani Gardens, BSK 1st Stage, Bengaluru - 560 050';
+  const cpMarketingAddress = '#32, Market Road, Basavanagudi, Bengaluru - 560 004';
+
   // 1. Centered Official Brand Logo
   if (menuTemplateAssets.invoiceLogo) {
-    const logoW = 42;
-    const logoH = 26; // matches 800x496 aspect ratio (1.6129:1)
-    const logoX = (210 - logoW) / 2; // 84mm centered on 210mm A4
+    const logoW = 40;
+    const logoH = 24.8; // preserves 800:496 aspect ratio
+    const logoX = (210 - logoW) / 2;
     doc.addImage(menuTemplateAssets.invoiceLogo, 'PNG', logoX, 8, logoW, logoH);
   }
 
-  // 2. Document Title
+  // 2. Document Title + Top Rule
   doc.setFont('times', 'bold');
-  doc.setFontSize(13);
+  doc.setFontSize(13.5);
+  doc.setTextColor(...maroonColor);
+  doc.text('TAX INVOICE', 105, 38.5, { align: 'center' });
+
+  doc.setDrawColor(180, 145, 85);
+  doc.setLineWidth(0.4);
+  doc.line(14, 41.5, 196, 41.5);
+
+  // 3. Two-Column Company & Invoice Metadata (Zero Overflow)
+  // Left Column: Company Details (X=14, maxWidth=104mm -> ends max X=118mm)
+  let leftHeaderY = 47;
+  const leftMaxW = 104;
+
+  doc.setFont('times', 'bold');
+  doc.setFontSize(10);
   doc.setTextColor(0, 0, 0);
-  doc.text('TAX INVOICE', 105, 39, { align: 'center' });
-
-  // 3. Company & Invoice Metadata
-  const cpGstin = cp.gstin || '29ACUPA7565Q1ZI';
-  doc.setFont('times', 'bold');
-  doc.setFontSize(9.5);
-  doc.text((cp.name || 'K R ANANTH MAYIA CATERERS').toUpperCase(), 14, 48);
-
-  doc.setFont('times', 'bold');
-  doc.setFontSize(8.5);
-  doc.text('#39/2, C2 GOVARDHANAGIRI,', 14, 53.5);
-  doc.text('KALYANI GARDENS, BSK 1ST STAGE,', 14, 58);
+  doc.splitTextToSize(cpName, leftMaxW).forEach(line => {
+    doc.text(line, 14, leftHeaderY);
+    leftHeaderY += 4.2;
+  });
 
   doc.setFont('times', 'normal');
-  doc.text('Bangalore - 560 050. India', 14, 62.5);
-  doc.text('Telefax - +91 90191 64761', 14, 67);
+  doc.setFontSize(8);
+  doc.setTextColor(40, 40, 40);
+  doc.splitTextToSize(`Corporate Office: ${cpCorpAddress}`, leftMaxW).forEach(line => {
+    doc.text(line, 14, leftHeaderY);
+    leftHeaderY += 3.8;
+  });
+  doc.splitTextToSize(`Marketing Office: ${cpMarketingAddress}`, leftMaxW).forEach(line => {
+    doc.text(line, 14, leftHeaderY);
+    leftHeaderY += 3.8;
+  });
+  doc.splitTextToSize(`Phone: ${cpPhone}`, leftMaxW).forEach(line => {
+    doc.text(line, 14, leftHeaderY);
+    leftHeaderY += 3.8;
+  });
+  doc.splitTextToSize(`Email: ${cpEmail}  |  Web: ${cpWebsite}`, leftMaxW).forEach(line => {
+    doc.text(line, 14, leftHeaderY);
+    leftHeaderY += 3.8;
+  });
 
   doc.setFont('times', 'bold');
-  doc.text(`GSTIN: ${cpGstin}`, 14, 71.5);
+  doc.setTextColor(0, 0, 0);
+  doc.text(`GSTIN: ${cpGstin}`, 14, leftHeaderY);
+  leftHeaderY += 4;
 
-  // Right side: Invoice Number & Date
+  // Right Column: Invoice Metadata Card (X=122 to 196, width=74mm)
   const invNo = ev.billing?.invoiceNumber || ev.invoiceNumber || (ev.id ? `016/${ev.id.slice(-5)}` : '016/26-27');
   const invDate = ev.billing?.invoiceDate || (ev.billing?.date ? formatMenuDateDDMMYYYY(ev.billing.date) : new Date().toLocaleDateString('en-GB', { day: '2-digit', month: '2-digit', year: 'numeric' }).replace(/\//g, '.'));
+  const payStatus = ev.billing?.status || (Number(ev.billing?.balanceDue) === 0 && Number(ev.billing?.totalAmount) > 0 ? 'Fully Paid' : 'Unpaid');
 
-  doc.setFont('times', 'bold');
-  doc.setFontSize(9);
-  doc.text(`TAX Invoice No.  : ${invNo}`, 135, 49);
-  doc.text(`TAX Invoice Date : ${invDate}`, 135, 54);
+  const metaBoxX = 122;
+  const metaBoxW = 74;
+  const metaRows = [
+    { label: 'Invoice No:', val: String(invNo) },
+    { label: 'Invoice Date:', val: String(invDate) },
+    { label: 'Event Ref:', val: String(ev.id || ev._id || 'N/A') },
+    { label: 'Payment Status:', val: String(payStatus) }
+  ];
 
-  // 4. Client Section (TO:) & Event Details
-  doc.setFont('times', 'bold');
-  doc.setFontSize(9.5);
-  doc.text('TO:', 14, 80);
+  let rightHeaderY = 47.5;
+  const metaContentLines = metaRows.map(r => ({
+    label: r.label,
+    lines: doc.splitTextToSize(r.val, 42)
+  }));
+  const metaTotalLines = metaContentLines.reduce((s, r) => s + Math.max(1, r.lines.length), 0);
+  const metaBoxH = Math.max(22, (metaTotalLines * 4.5) + 5);
 
+  doc.setFillColor(253, 248, 237);
+  doc.setDrawColor(180, 145, 85);
+  doc.setLineWidth(0.3);
+  doc.roundedRect(metaBoxX, 44, metaBoxW, metaBoxH, 1.5, 1.5, 'FD');
+
+  metaContentLines.forEach(item => {
+    doc.setFont('times', 'bold');
+    doc.setFontSize(8.5);
+    doc.setTextColor(...navyColor);
+    doc.text(item.label, metaBoxX + 3, rightHeaderY);
+    doc.setFont('times', 'bold');
+    doc.setTextColor(0, 0, 0);
+    item.lines.forEach((ln, li) => {
+      doc.text(ln, metaBoxX + metaBoxW - 3, rightHeaderY + (li * 4), { align: 'right' });
+    });
+    rightHeaderY += Math.max(1, item.lines.length) * 4.5;
+  });
+
+  const sectionDividerY = Math.max(leftHeaderY, 44 + metaBoxH) + 2.5;
+  doc.setDrawColor(180, 180, 180);
+  doc.setLineWidth(0.3);
+  doc.line(14, sectionDividerY, 196, sectionDividerY);
+
+  // 4. Structured Client (TO:) & Event Details Block
+  const clientCardY = sectionDividerY + 3;
   const custName = (typeof ev.customer === 'object' ? ev.customer?.name : ev.customer) || 'VALUED CLIENT';
+  const custPhone = (typeof ev.customer === 'object' ? ev.customer?.phone : '') || '';
   const custCompany = ev.customer?.company || ev.clientCompany || '';
   const custAddress = ev.customer?.address || '';
   const custGstin = ev.customer?.gstin || '';
 
-  let curY = 85;
-  doc.setFont('times', 'bold');
-  doc.setFontSize(8.5);
-  doc.text(custName.toUpperCase(), 14, curY);
-  curY += 4.5;
+  const safeSubFunctions = (Array.isArray(ev.subFunctions) ? ev.subFunctions : []).filter(Boolean);
+  const totalGuests = safeSubFunctions.length > 0
+    ? safeSubFunctions.reduce((s, sf) => s + (parseInt(sf.guestCount, 10) || 0), 0)
+    : (parseInt(ev.guestCount, 10) || 100);
 
-  if (custCompany) {
-    doc.text(custCompany.toUpperCase(), 14, curY);
-    curY += 4.5;
-  }
-  if (custAddress) {
-    doc.setFont('times', 'normal');
-    doc.setFontSize(8);
-    const addrLines = doc.splitTextToSize(custAddress, 85);
-    addrLines.forEach(l => {
-      doc.text(l, 14, curY);
-      curY += 4;
-    });
-  }
-  if (custGstin) {
-    doc.setFont('times', 'bold');
-    doc.setFontSize(8);
-    doc.text(`GSTIN: ${custGstin}`, 14, curY);
-    curY += 4;
-  }
-
-  // Right side: Event Date & Venue
   const rawEvDate = ev.date || (ev.dates && ev.dates[0]) || new Date().toISOString().split('T')[0];
   const evDateFormatted = formatDisplayDate(rawEvDate);
-  doc.setFont('times', 'bold');
-  doc.setFontSize(9);
-  doc.text(`Event Date : ${evDateFormatted}`, 135, 85);
   const resolvedVenue = resolveEventVenue(ev, options.venues || []);
-  if (resolvedVenue) {
-    doc.setFont('times', 'normal');
-    doc.setFontSize(8);
-    const venueLines = doc.splitTextToSize(`Venue: ${resolvedVenue}`, 62);
-    venueLines.forEach((vl, idx) => {
-      doc.text(vl, 135, 90 + (idx * 4));
+
+  // Pre-measure both columns before drawing card frame
+  const leftClientRows = [
+    { bold: true, lines: doc.splitTextToSize(custName.toUpperCase(), 96) }
+  ];
+  if (custCompany) leftClientRows.push({ bold: true, lines: doc.splitTextToSize(custCompany.toUpperCase(), 96) });
+  if (custPhone) leftClientRows.push({ bold: false, lines: doc.splitTextToSize(`Phone: ${custPhone}`, 96) });
+  if (custAddress) leftClientRows.push({ bold: false, lines: doc.splitTextToSize(custAddress, 96) });
+  if (custGstin) leftClientRows.push({ bold: true, lines: doc.splitTextToSize(`GSTIN: ${custGstin}`, 96) });
+
+  const rightEventRows = [
+    { label: 'Event Occasion:', lines: doc.splitTextToSize(ev.eventType || 'Catering Services', 46) },
+    { label: 'Event Date:', lines: doc.splitTextToSize(evDateFormatted || rawEvDate, 46) },
+    { label: 'Total Guests:', lines: [`${totalGuests} Pax`] },
+    ...(resolvedVenue ? [{ label: 'Venue:', lines: doc.splitTextToSize(resolvedVenue, 46) }] : [])
+  ];
+
+  const leftClientLinesTotal = leftClientRows.reduce((s, r) => s + r.lines.length, 0);
+  const rightEventLinesTotal = rightEventRows.reduce((s, r) => s + r.lines.length, 0);
+  const clientBoxH = Math.max(22, Math.max((leftClientLinesTotal * 4.2) + 9, (rightEventLinesTotal * 4.4) + 7));
+
+  doc.setFillColor(250, 250, 250);
+  doc.setDrawColor(200, 200, 200);
+  doc.setLineWidth(0.3);
+  doc.roundedRect(14, clientCardY, 182, clientBoxH, 1.5, 1.5, 'FD');
+
+  // Render Left Client Column
+  let curLeftClientY = clientCardY + 5;
+  doc.setFont('times', 'bold');
+  doc.setFontSize(8.5);
+  doc.setTextColor(...maroonColor);
+  doc.text('TO:', 17, curLeftClientY);
+  curLeftClientY += 4.5;
+
+  doc.setTextColor(0, 0, 0);
+  leftClientRows.forEach(row => {
+    doc.setFont('times', row.bold ? 'bold' : 'normal');
+    doc.setFontSize(8.5);
+    row.lines.forEach(ln => {
+      doc.text(ln, 17, curLeftClientY);
+      curLeftClientY += 4.1;
     });
-  }
+  });
+
+  // Render Right Event Column (X=118..193)
+  let curRightEventY = clientCardY + 5.5;
+  rightEventRows.forEach(row => {
+    doc.setFont('times', 'bold');
+    doc.setFontSize(8.5);
+    doc.setTextColor(...navyColor);
+    doc.text(row.label, 118, curRightEventY);
+    doc.setFont('times', 'normal');
+    doc.setTextColor(0, 0, 0);
+    row.lines.forEach((ln, li) => {
+      doc.text(ln, 146, curRightEventY + (li * 4.1));
+    });
+    curRightEventY += Math.max(1, row.lines.length) * 4.3;
+  });
 
   // 5. Table of Line Items
   const tableRows = [];
-  const safeSubFunctions = (Array.isArray(ev.subFunctions) ? ev.subFunctions : []).filter(Boolean);
-
   let calculatedSubtotal = 0;
   const rawEventDate = ev.date ? formatMenuDateDDMMYYYY(ev.date) : formatMenuDateDDMMYYYY(new Date().toISOString().split('T')[0]);
 
@@ -402,7 +494,6 @@ export const generateOfficialTaxInvoicePdf = (event, companyProfile, options = {
     });
   }
 
-  // Include configured Event Add-ons in line items
   if (ev.addons && Array.isArray(ev.addons) && ev.addons.length > 0) {
     ev.addons.forEach(ad => {
       const qty = Number(ad.quantity !== undefined ? ad.quantity : (ad.pax || 1));
@@ -426,6 +517,8 @@ export const generateOfficialTaxInvoicePdf = (event, companyProfile, options = {
 
   const explicitSubtotal = Number(ev.billing?.subtotal || ev.billing?.totalAmount || 0);
   const subtotal = explicitSubtotal > 0 ? explicitSubtotal : calculatedSubtotal;
+  const discountAmt = Math.max(0, Number(ev.billing?.discountAmount ?? ev.billing?.discount ?? 0));
+  const taxableSubtotal = Math.max(0, subtotal - discountAmt);
 
   const isGst = ev.billing?.taxType !== 'NON_GST';
   const taxRate = isGst ? (ev.billing?.taxRate !== undefined && !isNaN(Number(ev.billing.taxRate)) ? Math.max(0, Number(ev.billing.taxRate)) : 0) : 0;
@@ -438,16 +531,18 @@ export const generateOfficialTaxInvoicePdf = (event, companyProfile, options = {
 
   if (isGst && taxRate > 0) {
     if (isInterState) {
-      igstAmount = Math.round((subtotal * taxRate / 100) * 100) / 100;
+      igstAmount = Math.round((taxableSubtotal * taxRate / 100) * 100) / 100;
       totalTax = igstAmount;
     } else {
       const halfRate = taxRate / 2;
-      cgstAmount = Math.round((subtotal * halfRate / 100) * 100) / 100;
-      sgstAmount = Math.round((subtotal * halfRate / 100) * 100) / 100;
+      cgstAmount = Math.round((taxableSubtotal * halfRate / 100) * 100) / 100;
+      sgstAmount = Math.round((taxableSubtotal * halfRate / 100) * 100) / 100;
       totalTax = cgstAmount + sgstAmount;
     }
   }
-  const grandTotal = subtotal + totalTax;
+  const grandTotal = taxableSubtotal + totalTax;
+  const advancePaid = Math.max(0, Number(ev.billing?.advancePaid || 0));
+  const balanceDue = Math.max(0, grandTotal - advancePaid);
 
   // Add Summary Rows
   tableRows.push([
@@ -455,6 +550,14 @@ export const generateOfficialTaxInvoicePdf = (event, companyProfile, options = {
     { content: 'SUB TOTAL', styles: { fontStyle: 'bold', halign: 'right' } },
     { content: subtotal.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }), styles: { fontStyle: 'bold', halign: 'right' } }
   ]);
+
+  if (discountAmt > 0) {
+    tableRows.push([
+      '', '', '', '',
+      { content: 'DISCOUNT', styles: { fontStyle: 'bold', halign: 'right' } },
+      { content: `- ${discountAmt.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`, styles: { fontStyle: 'bold', halign: 'right' } }
+    ]);
+  }
 
   if (isGst && taxRate > 0) {
     if (isInterState) {
@@ -479,7 +582,7 @@ export const generateOfficialTaxInvoicePdf = (event, companyProfile, options = {
   } else if (!isGst) {
     tableRows.push([
       '', '', '', '',
-      { content: 'TAXATION (Non-GST / Commercial Quote)', styles: { fontStyle: 'bold', halign: 'right' } },
+      { content: 'TAXATION (Non-GST)', styles: { fontStyle: 'bold', halign: 'right' } },
       { content: '0.00', styles: { fontStyle: 'bold', halign: 'right' } }
     ]);
   } else {
@@ -492,60 +595,94 @@ export const generateOfficialTaxInvoicePdf = (event, companyProfile, options = {
 
   tableRows.push([
     '', '', '', '',
-    { content: 'TOTAL', styles: { fontStyle: 'bold', halign: 'right' } },
-    { content: grandTotal.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }), styles: { fontStyle: 'bold', halign: 'right' } }
+    { content: 'GRAND TOTAL', styles: { fontStyle: 'bold', halign: 'right', fillColor: [248, 240, 240] } },
+    { content: grandTotal.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }), styles: { fontStyle: 'bold', halign: 'right', fillColor: [248, 240, 240] } }
   ]);
 
-  const startTableY = Math.max(105, curY + 6);
+  if (advancePaid > 0) {
+    tableRows.push([
+      '', '', '', '',
+      { content: 'ADVANCE PAID', styles: { fontStyle: 'normal', halign: 'right' } },
+      { content: advancePaid.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }), styles: { fontStyle: 'normal', halign: 'right' } }
+    ]);
+    tableRows.push([
+      '', '', '', '',
+      { content: 'BALANCE DUE', styles: { fontStyle: 'bold', halign: 'right' } },
+      { content: balanceDue.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }), styles: { fontStyle: 'bold', halign: 'right' } }
+    ]);
+  }
+
+  const startTableY = clientCardY + clientBoxH + 4.5;
 
   renderTable(doc, {
     startY: startTableY,
-    head: [['DATE', 'ITEM DESCRIPTION', 'QUANTITY', 'UOM', 'AMOUNT', 'TOTAL']],
+    head: [['DATE', 'ITEM DESCRIPTION', 'QTY', 'UOM', 'RATE', 'AMOUNT']],
     body: tableRows,
     theme: 'plain',
+    showHead: 'everyPage',
     styles: {
       font: 'times',
-      fontSize: 9.5,
+      fontSize: 9,
       textColor: [0, 0, 0],
       lineColor: [0, 0, 0],
       lineWidth: 0.25,
-      cellPadding: 2.5
+      cellPadding: 2.3,
+      overflow: 'linebreak'
     },
     headStyles: {
       font: 'times',
       fontStyle: 'bold',
-      fontSize: 9.5,
+      fontSize: 9,
       halign: 'center',
       textColor: [0, 0, 0],
-      fillColor: [255, 255, 255],
+      fillColor: [248, 242, 232],
       lineColor: [0, 0, 0],
       lineWidth: 0.25
     },
     columnStyles: {
-      0: { cellWidth: 26, halign: 'center' },
-      1: { cellWidth: 68, halign: 'left' },
-      2: { cellWidth: 20, halign: 'center' },
+      0: { cellWidth: 24, halign: 'center' },
+      1: { cellWidth: 60, halign: 'left' },
+      2: { cellWidth: 18, halign: 'center' },
       3: { cellWidth: 16, halign: 'center' },
-      4: { cellWidth: 26, halign: 'right' },
-      5: { cellWidth: 26, halign: 'right' }
+      4: { cellWidth: 32, halign: 'right' },
+      5: { cellWidth: 30, halign: 'right' }
     },
-    margin: { left: 14, right: 14 }
+    margin: { left: 14, right: 14, top: 22, bottom: 20 },
+    didDrawPage: (data) => {
+      if (data.pageNumber > 1) {
+        doc.setFont('times', 'bold');
+        doc.setFontSize(8.5);
+        doc.setTextColor(...maroonColor);
+        doc.text(`${cpName} — TAX INVOICE (CONTD.)`, 14, 13);
+        doc.text(`Invoice No: ${invNo}`, 196, 13, { align: 'right' });
+        doc.setDrawColor(180, 145, 85);
+        doc.setLineWidth(0.3);
+        doc.line(14, 15.5, 196, 15.5);
+      }
+    }
   });
 
   const finalTableY = doc.lastAutoTable?.finalY || (startTableY + 50);
 
-  // 6. Amount in words
-  const wordsY = finalTableY + 6;
+  // 6. Amount in words (wrapped cleanly across 182mm)
+  let wordsY = finalTableY + 6;
+  const wordsLines = doc.splitTextToSize(`Amount in words: ${numberToWordsIndian(grandTotal)}`, 182);
+  if (wordsY + (wordsLines.length * 4.5) > 278) {
+    doc.addPage();
+    wordsY = 24;
+  }
   doc.setFont('times', 'bold');
   doc.setFontSize(9.5);
   doc.setTextColor(0, 0, 0);
-  doc.text(`Amount in words: ${numberToWordsIndian(grandTotal)}`, 14, wordsY);
+  wordsLines.forEach(wl => {
+    doc.text(wl, 14, wordsY);
+    wordsY += 4.5;
+  });
 
-  // 7. Instructions & Payment Details (Left) + Authorized Signature (Right)
+  // 7. Instructions & Payment Details (Left) + Authorized Signature (Right) + Bottom Corporate Card
   const allInstructions = collectEventInstructions(ev);
-  let curLeftY = wordsY + 7;
+  let curLeftY = wordsY + 3.5;
 
-  // Check if we need space or if page break is needed
   const instLines = [];
   allInstructions.forEach(inst => {
     if (allInstructions.length > 1) {
@@ -553,31 +690,41 @@ export const generateOfficialTaxInvoicePdf = (event, companyProfile, options = {
     }
     const rawLines = inst.text.split('\n');
     rawLines.forEach(rl => {
-      const wrapped = doc.splitTextToSize(rl, 110);
+      const wrapped = doc.splitTextToSize(rl, 88);
       wrapped.forEach(wl => instLines.push({ type: 'line', text: wl }));
     });
   });
 
-  const instHeight = instLines.length > 0 ? (instLines.length * 4.0) + 8 : 0;
-  const totalLeftHeight = instHeight + 35; // inst + bank details
-  const totalBlockHeight = Math.max(totalLeftHeight, 35);
-  const pageWasAdded = curLeftY + totalBlockHeight > 275;
+  const instHeight = instLines.length > 0 ? (instLines.length * 3.8) + 7 : 0;
+  const bankDetailsHeight = 28;
+  const leftFooterBottom = curLeftY + instHeight + bankDetailsHeight;
+  const rightSigBottom = curLeftY + 22;
 
-  if (pageWasAdded) {
-    // If overflowing, add page
+  // Ensure Left column fits above page bottom (282) AND Right Signature clears Corporate Card (Y=248..284)
+  if (leftFooterBottom > 282 || rightSigBottom > 245) {
     doc.addPage();
-    curLeftY = 25;
+    doc.setFont('times', 'bold');
+    doc.setFontSize(8.5);
+    doc.setTextColor(...maroonColor);
+    doc.text(`${cpName} — TAX INVOICE (CONTD.)`, 14, 13);
+    doc.text(`Invoice No: ${invNo}`, 196, 13, { align: 'right' });
+    doc.setDrawColor(180, 145, 85);
+    doc.setLineWidth(0.3);
+    doc.line(14, 15.5, 196, 15.5);
+    curLeftY = 24;
   }
+
+  const sigStartY = curLeftY;
 
   if (instLines.length > 0) {
     doc.setFont('times', 'bold');
-    doc.setFontSize(9.5);
+    doc.setFontSize(9);
     doc.setTextColor(0, 0, 0);
-    doc.text('Instructions:', 14, curLeftY);
-    curLeftY += 4.5;
+    doc.text('Terms & Special Instructions:', 14, curLeftY);
+    curLeftY += 4.2;
 
     doc.setFont('times', 'normal');
-    doc.setFontSize(8.5);
+    doc.setFontSize(8);
     instLines.forEach(l => {
       if (l.type === 'header') {
         doc.setFont('times', 'bold');
@@ -586,71 +733,93 @@ export const generateOfficialTaxInvoicePdf = (event, companyProfile, options = {
       } else {
         doc.text(l.text, 14, curLeftY);
       }
-      curLeftY += 4.0;
+      curLeftY += 3.8;
     });
     curLeftY += 3;
   }
 
-  // Bank & Payment Details
+  // Bank & Payment Details (Left Column, X=14..102)
   doc.setFont('times', 'bold');
-  doc.setFontSize(9.5);
+  doc.setFontSize(9);
   doc.setTextColor(0, 0, 0);
   doc.text('Bank & Payment Details:', 14, curLeftY);
-  curLeftY += 4.5;
+  curLeftY += 4.3;
 
+  doc.setFont('times', 'normal');
+  doc.setFontSize(8.2);
+  doc.text(`Account Name: ${(cp.accountName || cpName)}`, 14, curLeftY); curLeftY += 4;
+  doc.text('Account Number: 1304013000000051', 14, curLeftY); curLeftY += 4;
+  doc.text('IFSC Code: KVBL0001304', 14, curLeftY); curLeftY += 4;
+  doc.text('Bank: KARUR VYSYA BANK', 14, curLeftY); curLeftY += 4;
+  doc.text('Branch: HALASURU (Code: 1304)', 14, curLeftY); curLeftY += 4;
+
+  // Authorized Signatory (Right Column, cleanly above Corporate Footer Card)
+  doc.setFont('times', 'bold');
+  doc.setFontSize(9);
+  doc.setTextColor(0, 0, 0);
+  doc.text(`FOR ${cpName}`, 196, sigStartY, { align: 'right' });
   doc.setFont('times', 'normal');
   doc.setFontSize(8.5);
-  doc.text(`Account Name :- ${(cp.accountName || cp.name || 'K R ANANTH MAYIA CATERERS').toUpperCase()}`, 14, curLeftY); curLeftY += 4.2;
-  doc.text('Account Number: 1304013000000051', 14, curLeftY); curLeftY += 4.2;
-  doc.text('IFSC CODE :- KVBL0001304', 14, curLeftY); curLeftY += 4.2;
-  doc.text('BANK :- KARUR VYSYA BANK', 14, curLeftY); curLeftY += 4.2;
-  doc.text('BRANCH :- HALASURU', 14, curLeftY); curLeftY += 4.2;
-  doc.text('BRANCH CODE :- 1304', 14, curLeftY); curLeftY += 4.2;
+  doc.text('Authorized Signature', 196, sigStartY + 18, { align: 'right' });
 
-  // Authorized Signatory (aligned on the active page alongside bank details)
-  const sigY = pageWasAdded ? 25 : wordsY + 7;
-  doc.setFont('times', 'bold');
-  doc.setFontSize(9.5);
-  doc.setTextColor(0, 0, 0);
-  doc.text(`FOR ${(cp.name || 'K R ANANTH MAYIA CATERERS').toUpperCase()}`, 135, sigY);
-  doc.setFont('times', 'normal');
-  doc.setFontSize(9);
-  doc.text('Authorized Signature', 140, sigY + 20);
-
-  // 8. Crisp Branded Corporate Footer Card at bottom right of last page
+  // 8. Crisp Branded Corporate Footer Card at bottom right of last page (Zero Text Overflow!)
   const totalInvPages = doc.internal.getNumberOfPages();
   doc.setPage(totalInvPages);
 
-  const cardX = 118;
-  const cardY = 254;
-  const cardW = 78;
-  const cardH = 30;
+  const cardX = 104;
+  const cardW = 92; // spans X=104..196 (aligned right with table)
+  const cardInnerW = cardW - 6; // 86mm usable inner width
+  const cardH = 36;
+  const cardY = 248;
 
   doc.setFillColor(255, 255, 255);
-  doc.setDrawColor(156, 21, 25);
+  doc.setDrawColor(...maroonColor);
   doc.setLineWidth(0.4);
   doc.roundedRect(cardX, cardY, cardW, cardH, 1.5, 1.5, 'FD');
 
   // Crimson accent top strip
-  doc.setFillColor(156, 21, 25);
+  doc.setFillColor(...maroonColor);
   doc.rect(cardX, cardY, cardW, 2.5, 'F');
 
   doc.setFont('times', 'bold');
   doc.setFontSize(8.5);
-  doc.setTextColor(156, 21, 25);
-  doc.text('K R ANANTH MAYIA CATERERS', cardX + (cardW / 2), cardY + 6.5, { align: 'center' });
+  doc.setTextColor(...maroonColor);
+  doc.text(cpName, cardX + (cardW / 2), cardY + 6.5, { align: 'center' });
 
+  let fY = cardY + 10.8;
   doc.setFont('times', 'normal');
   doc.setFontSize(6.5);
   doc.setTextColor(40, 40, 40);
-  doc.text('Corporate Office: #39/2, C2 Govardhanagiri, Kalyani Gardens,', cardX + 3, cardY + 11);
-  doc.text('BSK 1st Stage, Bengaluru - 560 050', cardX + 3, cardY + 14);
-  doc.text('Marketing Office: #32, Market Road, Basavanagudi, Bengaluru - 560 004', cardX + 3, cardY + 17.5);
-  doc.text('Phone: +91 90191 64761 / +91 80 2660 3267', cardX + 3, cardY + 21);
+
+  doc.splitTextToSize(`Corporate Office: ${cpCorpAddress}`, cardInnerW).forEach(line => {
+    doc.text(line, cardX + 3, fY);
+    fY += 3.1;
+  });
+  doc.splitTextToSize(`Marketing Office: ${cpMarketingAddress}`, cardInnerW).forEach(line => {
+    doc.text(line, cardX + 3, fY);
+    fY += 3.1;
+  });
+  doc.splitTextToSize(`Phone: ${cpPhone}`, cardInnerW).forEach(line => {
+    doc.text(line, cardX + 3, fY);
+    fY += 3.2;
+  });
 
   doc.setFont('times', 'bold');
-  doc.setTextColor(156, 21, 25);
-  doc.text('Email: info@krananthmayiacaterers.com  |  www.krananthmayiacaterers.com', cardX + 3, cardY + 25.5);
+  doc.setTextColor(...maroonColor);
+  doc.setFontSize(6.4);
+  doc.text(`Email: ${cpEmail}`, cardX + 3, fY);
+  fY += 3.2;
+  doc.text(`Web: ${cpWebsite}`, cardX + 3, fY);
+
+  // Page numbering & subtle bottom strip across all pages
+  for (let p = 1; p <= totalInvPages; p++) {
+    doc.setPage(p);
+    doc.setFont('times', 'italic');
+    doc.setFontSize(7.5);
+    doc.setTextColor(100, 100, 100);
+    doc.text(`Thank you for choosing ${cp.name || 'K R Ananth Mayia Caterers'}.`, 14, 290);
+    doc.text(`Page ${p} of ${totalInvPages}`, 196, 290, { align: 'right' });
+  }
 
   const safeEventId = (ev.id || 'INV').replace(/[^a-zA-Z0-9_-]/g, '_');
   const filename = `Tax_Invoice_${safeEventId}.pdf`;
@@ -711,30 +880,37 @@ export const calculatePdfReport = async (event, dataList, companyProfile, lang =
   const cpTagline = cp.tagline || 'Pioneers in authentic, pure vegetarian catering since 1953';
   const cpGstin = cp.gstin || '29ACUPA7565Q1ZI';
   const cpPhone = cp.phone || '+91 90191 64761';
+  const cpEmail = cp.email || 'info@krananthmayiacaterers.com';
+  const cpWebsite = cp.website || 'www.krananthmayiacaterers.com';
   const cpAddress = cp.address || '#39/2, C2 Govardhanagiri, Kalyani Gardens, BSK 1st Stage, Bengaluru - 560050';
   const curr = (cp.currency === '₹' || !cp.currency || cp.currency === 'INR') ? 'Rs.' : cp.currency;
 
   // Event Details Registry metadata
-  const clientName = (ev.customer && typeof ev.customer === 'object' ? ev.customer.name : ev.customer) || '';
-  const evId = ev.id || ev._id || '';
+  const clientName = (ev.customer && typeof ev.customer === 'object' ? ev.customer.name : ev.customer) || 'Valued Client';
+  const clientPhone = (ev.customer && typeof ev.customer === 'object' ? ev.customer.phone : '') || '';
+  const evId = ev.id || ev._id || 'QUOT-2026';
   const evDate = ev.date || (ev.dates && ev.dates[0]) || new Date().toISOString().split('T')[0];
-  const evType = ev.eventType || '';
+  const evDateFormatted = formatDisplayDate(evDate) || evDate;
+  const evType = ev.eventType || 'Catering Event';
   const resolvedVenue = resolveEventVenue(ev);
-  const hasVenue = Boolean(resolvedVenue);
-  const cardHeight = hasVenue ? 28 : 22;
+  const safeSubFunctions = (Array.isArray(ev.subFunctions) ? ev.subFunctions : []).filter(Boolean);
+  const totalPaxCount = safeSubFunctions.length > 0
+    ? safeSubFunctions.reduce((s, sf) => s + (parseInt(sf.guestCount, 10) || 0), 0)
+    : (parseInt(ev.guestCount, 10) || 225);
 
-  const drawQuotationPageFrame = (docInstance, pageNum) => {
-    // 1. Royal Ivory Parchment Background (clean, without legacy logos)
+  const drawParchmentFill = (docInstance) => {
     docInstance.setFillColor(254, 252, 247);
     docInstance.rect(0, 0, 210, 297, 'F');
+  };
 
-    // 2. Double Gold Borders
+  const drawBordersAndContinuationHeader = (docInstance, pageNum) => {
+    // Double Gold Borders (Stroke only — safe to draw over finished page!)
     docInstance.setDrawColor(210, 172, 103);
     docInstance.setLineWidth(0.6);
-    docInstance.rect(10, 10, 190, 277);
+    docInstance.rect(10, 10, 190, 277, 'D');
 
     docInstance.setLineWidth(0.25);
-    docInstance.rect(11.5, 11.5, 187, 274);
+    docInstance.rect(11.5, 11.5, 187, 274, 'D');
 
     // Corner accents in crimson
     const corners = [
@@ -749,127 +925,188 @@ export const calculatePdfReport = async (event, dataList, companyProfile, lang =
       docInstance.setFont('helvetica', 'bold');
       docInstance.setFontSize(8.5);
       docInstance.setTextColor(156, 21, 25);
-      docInstance.text('K R ANANTH MAYIA CATERERS — COMMERCIAL QUOTATION', 15, 18);
+      const docTitleLabel = type === 'invoice' ? 'COMMERCIAL QUOTATION' : 'MATERIALS ESTIMATE';
+      docInstance.text(`${cpName.toUpperCase()} — ${docTitleLabel} (CONTD.)`, 15, 18);
+      docInstance.setFont('helvetica', 'normal');
+      docInstance.setFontSize(8);
+      docInstance.setTextColor(60, 60, 60);
+      docInstance.text(`Ref: ${evId}`, 195, 18, { align: 'right' });
       docInstance.setDrawColor(210, 172, 103);
       docInstance.setLineWidth(0.3);
       docInstance.line(15, 20.5, 195, 20.5);
     }
   };
 
-  // PAGE 1: OFFICIAL ROYAL PARCHMENT & BRAND HEADER
-  drawQuotationPageFrame(doc, 1);
+  const addStyledQuotationPage = (docInstance) => {
+    docInstance.addPage();
+    drawParchmentFill(docInstance);
+    return 25;
+  };
 
-  // Official Brand Logo (ANANTH MAYIA CATERERS)
+  // PAGE 1: OFFICIAL ROYAL PARCHMENT & BRAND HEADER
+  drawParchmentFill(doc);
+
+  // Official Brand Logo (Top Left: X=15..49, Y=14..35)
   if (menuTemplateAssets.invoiceLogo) {
-    const logoW = 38;
-    const logoH = 23.56;
+    const logoW = 34;
+    const logoH = 21.08; // preserves 800:496 aspect ratio cleanly
     doc.addImage(menuTemplateAssets.invoiceLogo, 'PNG', 15, 14, logoW, logoH);
   }
 
-  // Header Brand & Company Details (Right of Logo)
-  const headerTextX = menuTemplateAssets.invoiceLogo ? 56 : 15;
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(13.5);
-  doc.setTextColor(...maroonColor);
-  doc.text('K R ANANTH MAYIA CATERERS', headerTextX, 19);
-
-  doc.setFont('helvetica', 'italic');
-  doc.setFontSize(8);
-  doc.setTextColor(...navyColor);
-  doc.text(cpTagline, headerTextX, 23.5);
-
-  doc.setFont('helvetica', 'normal');
-  doc.setFontSize(7.2);
-  doc.setTextColor(60, 60, 60);
-  doc.text(cpAddress, headerTextX, 27.8);
-  doc.text(`GSTIN: ${cpGstin}  |  Phone: ${cpPhone}  |  info@krananthmayiacaterers.com`, headerTextX, 32);
-
-  // Document Type Top-Right Banner
+  // Document Type Top-Right Banner + Aligned Metadata Column (X=140..195, width=55mm)
+  const rightColX = 140;
+  const rightColW = 55;
   doc.setFillColor(...maroonColor);
-  doc.roundedRect(136, 14, 59, 9.5, 1.5, 1.5, 'F');
+  doc.roundedRect(rightColX, 14, rightColW, 8.5, 1.5, 1.5, 'F');
   doc.setTextColor(255, 255, 255);
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(8.5);
+  doc.setFontSize(8.2);
   const titleText = type === 'invoice' ? 'COMMERCIAL QUOTATION' : 'MATERIALS ESTIMATE';
-  doc.text(titleText, 165.5, 20, { align: 'center' });
+  doc.text(titleText, rightColX + (rightColW / 2), 19.4, { align: 'center' });
 
-  // Reference & Date below banner
+  // Reference, Date & Status strictly below banner in dedicated right column
+  let rightMetaY = 26.5;
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(7.5);
-  doc.setTextColor(60, 60, 60);
-  doc.text(`Date: ${evDate}`, 195, 28, { align: 'right' });
+  doc.setTextColor(...navyColor);
+  doc.text(`Date: ${evDateFormatted}`, 195, rightMetaY, { align: 'right' });
+  rightMetaY += 4.2;
+
+  doc.setFont('helvetica', 'bold');
+  doc.setTextColor(50, 50, 50);
+  const refLines = doc.splitTextToSize(`Ref: ${evId}`, rightColW);
+  refLines.forEach(rl => {
+    doc.text(rl, 195, rightMetaY, { align: 'right' });
+    rightMetaY += 3.8;
+  });
+
+  if (ev.status) {
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7);
+    doc.setTextColor(90, 90, 90);
+    doc.text(`Status: ${ev.status}`, 195, rightMetaY, { align: 'right' });
+    rightMetaY += 3.5;
+  }
+
+  // Center Company Details Block (Strictly bounded to X=52..136, maxWidth=84mm so ZERO overlap with right column!)
+  const headerTextX = menuTemplateAssets.invoiceLogo ? 52 : 15;
+  const centerMaxW = rightColX - headerTextX - 4; // 140 - 52 - 4 = 84mm!
+  let centerY = 18.2;
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(12.5);
+  doc.setTextColor(...maroonColor);
+  doc.splitTextToSize(cpName.toUpperCase(), centerMaxW).forEach(ln => {
+    doc.text(ln, headerTextX, centerY);
+    centerY += 4.6;
+  });
+
+  doc.setFont('helvetica', 'italic');
+  doc.setFontSize(7.8);
+  doc.setTextColor(...navyColor);
+  doc.splitTextToSize(cpTagline, centerMaxW).forEach(ln => {
+    doc.text(ln, headerTextX, centerY);
+    centerY += 3.8;
+  });
+
   doc.setFont('helvetica', 'normal');
-  const evIdText = ev.id || ev._id || 'QUOT-2026';
-  doc.text(`Ref: ${evIdText}`, 195, 32.5, { align: 'right' });
+  doc.setFontSize(7);
+  doc.setTextColor(60, 60, 60);
+  doc.splitTextToSize(cpAddress, centerMaxW).forEach(ln => {
+    doc.text(ln, headerTextX, centerY);
+    centerY += 3.4;
+  });
+  doc.splitTextToSize(`GSTIN: ${cpGstin}  |  Ph: ${cpPhone}`, centerMaxW).forEach(ln => {
+    doc.text(ln, headerTextX, centerY);
+    centerY += 3.4;
+  });
+  doc.splitTextToSize(`Email: ${cpEmail}  |  ${cpWebsite}`, centerMaxW).forEach(ln => {
+    doc.text(ln, headerTextX, centerY);
+    centerY += 3.4;
+  });
 
-  // Gold Divider Line below Header
+  // Dynamic Gold Divider Line strictly BELOW logo (Y>=37.5mm) and wrapped company/meta text!
+  const headerBottomY = Math.max(37.5, centerY + 1.5, rightMetaY + 1.5);
   doc.setDrawColor(...goldColor);
-  doc.setLineWidth(0.4);
-  doc.line(15, 36.5, 195, 36.5);
+  doc.setLineWidth(0.45);
+  doc.line(15, headerBottomY, 195, headerBottomY);
 
-  // Soft Glassmorphic Card Container for Client Info
-  const cardStartY = 39.5;
+  // Structured Customer & Event Metadata Card (wraps cleanly, zero overlap)
+  const cardStartY = headerBottomY + 3.5;
+
+  const leftCardFields = [
+    { label: `${t.clientName || 'Client Name'}:`, lines: doc.splitTextToSize(String(clientName), 60) },
+    { label: 'Contact No:', lines: doc.splitTextToSize(clientPhone || 'N/A', 60) },
+    { label: `${t.eventId || 'Quotation ID'}:`, lines: doc.splitTextToSize(String(evId), 60) },
+    { label: 'Venue:', lines: doc.splitTextToSize(resolvedVenue || 'To be finalized', 60) }
+  ];
+
+  const rightCardFields = [
+    { label: 'Event Name:', lines: doc.splitTextToSize(String(evType), 52) },
+    { label: `${t.eventDate || 'Event Date'}:`, lines: doc.splitTextToSize(String(evDateFormatted), 52) },
+    { label: 'Guests (PAX):', lines: [`${totalPaxCount} Pax`] }
+  ];
+
+  const leftLineTotal = leftCardFields.reduce((s, f) => s + Math.max(1, f.lines.length), 0);
+  const rightLineTotal = rightCardFields.reduce((s, f) => s + Math.max(1, f.lines.length), 0);
+  const cardHeight = Math.max(24, Math.max(leftLineTotal, rightLineTotal) * 4.8 + 5);
+
   doc.setFillColor(253, 248, 237);
   doc.roundedRect(15, cardStartY, 180, cardHeight, 2, 2, 'F');
   doc.setDrawColor(210, 180, 130);
   doc.setLineWidth(0.3);
   doc.roundedRect(15, cardStartY, 180, cardHeight, 2, 2, 'D');
 
-  doc.setTextColor(...navyColor);
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(9);
-  doc.text(`${t.clientName || 'Client Name'}:`, 19, cardStartY + 6.5);
-  doc.setFont('helvetica', 'normal');
-  doc.setTextColor(30, 30, 30);
-  doc.text(clientName, 45, cardStartY + 6.5);
-
-  doc.setTextColor(...navyColor);
-  doc.setFont('helvetica', 'bold');
-  doc.text(`${t.eventId || 'Quotation ID'}:`, 19, cardStartY + 14.5);
-  doc.setFont('helvetica', 'normal');
-  doc.setTextColor(30, 30, 30);
-  doc.text(evId, 45, cardStartY + 14.5);
-
-  doc.setTextColor(...navyColor);
-  doc.setFont('helvetica', 'bold');
-  doc.text(`${t.eventDate || 'Event Date'}:`, 122, cardStartY + 6.5);
-  doc.setFont('helvetica', 'normal');
-  doc.setTextColor(30, 30, 30);
-  doc.text(evDate, 148, cardStartY + 6.5);
-
-  doc.setTextColor(...navyColor);
-  doc.setFont('helvetica', 'bold');
-  doc.text('Event Type:', 122, cardStartY + 14.5);
-  doc.setFont('helvetica', 'normal');
-  doc.setTextColor(30, 30, 30);
-  doc.text(evType, 148, cardStartY + 14.5);
-
-  if (hasVenue) {
-    doc.setTextColor(...navyColor);
+  let curLeftCardY = cardStartY + 5.8;
+  leftCardFields.forEach(f => {
     doc.setFont('helvetica', 'bold');
-    doc.text('Execution Venue:', 19, cardStartY + 22.5);
+    doc.setFontSize(8.5);
+    doc.setTextColor(...navyColor);
+    doc.text(f.label, 19, curLeftCardY);
     doc.setFont('helvetica', 'normal');
     doc.setTextColor(30, 30, 30);
-    doc.text(resolvedVenue, 52, cardStartY + 22.5);
-  }
+    f.lines.forEach((ln, li) => {
+      doc.text(ln, 46, curLeftCardY + (li * 4.2));
+    });
+    curLeftCardY += Math.max(1, f.lines.length) * 4.8;
+  });
+
+  let curRightCardY = cardStartY + 5.8;
+  rightCardFields.forEach(f => {
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(8.5);
+    doc.setTextColor(...navyColor);
+    doc.text(f.label, 112, curRightCardY);
+    doc.setFont('helvetica', 'normal');
+    doc.setTextColor(30, 30, 30);
+    f.lines.forEach((ln, li) => {
+      doc.text(ln, 139, curRightCardY + (li * 4.2));
+    });
+    curRightCardY += Math.max(1, f.lines.length) * 4.8;
+  });
+
+  const tableStartY = cardStartY + cardHeight + 4.5;
 
   // Table Generation based on report type
   if (type === 'invoice') {
-    // Invoice details table
-    const safeSubFunctions = (Array.isArray(ev.subFunctions) ? ev.subFunctions : []).filter(Boolean);
     const subFunctions = safeSubFunctions.length > 0
       ? safeSubFunctions
       : [{ id: 'sf-1', name: 'Lunch / Wedding Feast', guestCount: 225 }];
 
-    const tableHeaders = [['Function / Session Description', 'Guest Count', 'Price / Plate', 'Subtotal Amount']];
+    const tableHeaders = [['Function / Session Description', 'Qty', 'Unit', 'Rate / Unit', 'Amount']];
     const tableBody = subFunctions.map(sf => {
       const itm = (sf && typeof sf === 'object') ? sf : { name: String(sf || 'Function') };
       const gCount = parseInt(itm.guestCount, 10) || 0;
-      const pRate = (itm.pricePerPlate !== undefined && itm.pricePerPlate !== null && itm.pricePerPlate !== '') ? parseFloat(itm.pricePerPlate) : (parseFloat(ev.billing?.pricePerPlate) || 975);
+      const pRate = (itm.pricePerPlate !== undefined && itm.pricePerPlate !== null && itm.pricePerPlate !== '')
+        ? parseFloat(itm.pricePerPlate)
+        : (parseFloat(ev.billing?.pricePerPlate) || 0);
       const subTotal = gCount * pRate;
+      const dateTag = itm.date ? ` (${formatMenuDateDDMMYYYY(itm.date)})` : '';
+      const servingTag = (itm.servingType || itm.serviceStyle) ? ` [${itm.servingType || itm.serviceStyle}]` : '';
       return [
-        itm.name || 'Catering Function',
-        `${gCount} Pax`,
+        `${itm.name || 'Catering Function'}${dateTag}${servingTag}`,
+        String(gCount),
+        'Pax',
         formatCurrencyValue(pRate, curr),
         formatCurrencyValue(subTotal, curr)
       ];
@@ -886,7 +1123,8 @@ export const calculatePdfReport = async (event, dataList, companyProfile, lang =
         const uom = ad.category === 'Water Bottle' ? 'Units' : 'Pax';
         tableBody.push([
           `[${catLabel}] ${itemLabel}${sessionLabel}`,
-          `${qty} ${uom}`,
+          String(qty),
+          uom,
           formatCurrencyValue(rate, curr),
           formatCurrencyValue(rowTotal, curr)
         ]);
@@ -896,50 +1134,56 @@ export const calculatePdfReport = async (event, dataList, companyProfile, lang =
     renderTable(doc, {
       head: tableHeaders,
       body: tableBody,
-      startY: hasVenue ? 72 : 66,
+      startY: tableStartY,
       theme: 'grid',
-      headStyles: { fillColor: maroonColor, textColor: [255, 255, 255], fontStyle: 'bold', fontSize: 9.5, halign: 'left' },
-      styles: { fontSize: 9, cellPadding: 3.5, textColor: [30, 30, 30] },
+      showHead: 'everyPage',
+      headStyles: { fillColor: maroonColor, textColor: [255, 255, 255], fontStyle: 'bold', fontSize: 9, halign: 'left' },
+      styles: { fontSize: 8.8, cellPadding: 3.2, textColor: [30, 30, 30], overflow: 'linebreak' },
       alternateRowStyles: { fillColor: [253, 248, 237] },
-      margin: { left: 15, right: 15 },
+      margin: { left: 15, right: 15, top: 26, bottom: 24 },
       tableBorderColor: [210, 180, 130],
       tableLineWidth: 0.3,
       columnStyles: {
-        0: { cellWidth: 80, halign: 'left' },
-        1: { cellWidth: 30, halign: 'center' },
-        2: { cellWidth: 32, halign: 'right' },
-        3: { cellWidth: 38, halign: 'right' }
+        0: { cellWidth: 76, halign: 'left' },
+        1: { cellWidth: 22, halign: 'center' },
+        2: { cellWidth: 16, halign: 'center' },
+        3: { cellWidth: 30, halign: 'right' },
+        4: { cellWidth: 34, halign: 'right' }
+      },
+      willDrawPage: (data) => {
+        if (data.pageNumber > 1) {
+          drawParchmentFill(doc);
+        }
       }
     });
 
-    const finalY = doc.lastAutoTable?.finalY || doc.previousAutoTable?.finalY || 100;
-
-    // Financial Aggregates Summary Box Right-Aligned
-    const boxStartY = finalY + 4;
-    let currentY = boxStartY + 6.5;
+    const finalY = doc.lastAutoTable?.finalY || doc.previousAutoTable?.finalY || (tableStartY + 35);
 
     const isGst = ev.billing?.taxType !== 'NON_GST';
     const isInter = Boolean(ev.billing?.isInterState);
     const taxRate = isGst ? (ev.billing?.taxRate !== undefined && !isNaN(Number(ev.billing.taxRate)) ? Math.max(0, Number(ev.billing.taxRate)) : 0) : 0;
-    const totalPax = subFunctions.reduce((s, sf) => s + (parseInt(sf.guestCount, 10) || 0), 0) || 225;
     const sessionsTotal = subFunctions.reduce((sum, sf) => {
       const itm = (sf && typeof sf === 'object') ? sf : { name: String(sf || 'Function') };
       const gCount = parseInt(itm.guestCount, 10) || 0;
-      const pRate = (itm.pricePerPlate !== undefined && itm.pricePerPlate !== null && itm.pricePerPlate !== '') ? parseFloat(itm.pricePerPlate) : (parseFloat(ev.billing?.pricePerPlate) || 975);
+      const pRate = (itm.pricePerPlate !== undefined && itm.pricePerPlate !== null && itm.pricePerPlate !== '') ? parseFloat(itm.pricePerPlate) : (parseFloat(ev.billing?.pricePerPlate) || 0);
       return sum + (gCount * pRate);
     }, 0);
     const addonsTotal = (ev.addons && Array.isArray(ev.addons))
       ? ev.addons.reduce((sum, ad) => sum + ((Number(ad.quantity !== undefined ? ad.quantity : ad.pax) || 0) * (Number(ad.rate !== undefined ? ad.rate : ad.price) || 0)), 0)
       : 0;
     const subtotalAmt = Number(ev.billing?.subtotal || ev.billing?.totalAmount || (sessionsTotal + addonsTotal));
-    const taxAmt = isGst ? Math.round((subtotalAmt * (taxRate / 100)) * 100) / 100 : 0;
-    const grandAmt = subtotalAmt + taxAmt;
+    const discountAmt = Math.max(0, Number(ev.billing?.discountAmount ?? ev.billing?.discount ?? 0));
+    const taxableAmt = Math.max(0, subtotalAmt - discountAmt);
+    const taxAmt = isGst ? Math.round((taxableAmt * (taxRate / 100)) * 100) / 100 : 0;
+    const grandAmt = taxableAmt + taxAmt;
     const balAmt = grandAmt - (parseFloat(ev.billing?.advancePaid) || 0);
 
     const rows = [
       { label: t.subtotal || 'Subtotal Amount:', val: subtotalAmt }
     ];
-
+    if (discountAmt > 0) {
+      rows.push({ label: 'Discount:', val: `- ${formatCurrencyValue(discountAmt, curr)}`, isRawText: true });
+    }
     if (isGst && taxRate > 0) {
       if (!isInter) {
         const halfRateStr = (taxRate / 2).toString();
@@ -953,11 +1197,17 @@ export const calculatePdfReport = async (event, dataList, companyProfile, lang =
     } else {
       rows.push({ label: 'GST Mode:', val: '0% (Exempted)', isRawText: true });
     }
-    rows.push({ label: t.grandTotal || 'Grand Invoice Total:', val: grandAmt, highlight: true });
+    rows.push({ label: t.grandTotal || 'Grand Total:', val: grandAmt, highlight: true });
     rows.push({ label: t.advance || 'Advance Deposited:', val: ev.billing?.advancePaid || 0 });
 
     const totalRowsCount = rows.length + 1;
-    const boxHeight = (totalRowsCount * 6.5) + 5;
+    const boxHeight = (totalRowsCount * 6.2) + 5;
+
+    let boxStartY = finalY + 5;
+    if (boxStartY + boxHeight > 272) {
+      boxStartY = addStyledQuotationPage(doc);
+    }
+    let currentY = boxStartY + 6.2;
 
     // Card background for finance summary with proper padding
     doc.setFillColor(253, 248, 237);
@@ -973,7 +1223,7 @@ export const calculatePdfReport = async (event, dataList, companyProfile, lang =
       doc.text(r.label, 107, currentY);
       const textVal = r.isRawText ? String(r.val) : formatCurrencyValue(r.val, curr);
       doc.text(textVal, 190, currentY, { align: 'right' });
-      currentY += 6.5;
+      currentY += 6.2;
     });
 
     // Boundary line before Outstanding Balance Due
@@ -987,12 +1237,25 @@ export const calculatePdfReport = async (event, dataList, companyProfile, lang =
     doc.setTextColor(...maroonColor);
     doc.text(t.balance || 'Outstanding Balance Due:', 107, currentY);
     doc.text(formatCurrencyValue(balAmt, curr), 190, currentY, { align: 'right' });
-    currentY += 6.5;
+    currentY += 6.2;
+
+    // Amount in words cleanly aligned left on same page/below box
+    let nextY = boxStartY + boxHeight + 5;
+    const amtWordsLines = doc.splitTextToSize(`Amount in Words: ${numberToWordsIndian(grandAmt)}`, 180);
+    if (nextY + (amtWordsLines.length * 4.2) > 272) {
+      nextY = addStyledQuotationPage(doc);
+    }
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(8.2);
+    doc.setTextColor(...navyColor);
+    amtWordsLines.forEach(wl => {
+      doc.text(wl, 15, nextY);
+      nextY += 4.2;
+    });
+    nextY += 2;
 
     // Instructions Card (Dynamic, wrapping, multiple instructions, preserving line breaks)
     const allInstructions = collectEventInstructions(ev);
-    let nextY = Math.max(currentY + 4, boxStartY + boxHeight + 4);
-
     if (allInstructions.length > 0) {
       const instLines = [];
       allInstructions.forEach(inst => {
@@ -1007,9 +1270,8 @@ export const calculatePdfReport = async (event, dataList, companyProfile, lang =
       });
 
       const instBoxHeight = (instLines.length * 4.2) + 10;
-      if (nextY + instBoxHeight > 270) {
-        doc.addPage();
-        nextY = 25;
+      if (nextY + instBoxHeight > 272) {
+        nextY = addStyledQuotationPage(doc);
       }
 
       doc.setFillColor(253, 248, 237);
@@ -1044,9 +1306,8 @@ export const calculatePdfReport = async (event, dataList, companyProfile, lang =
     }
 
     // Highlighted Yellow Note Box (Matching Estimation Reference)
-    if (nextY + 12 > 280) {
-      doc.addPage();
-      nextY = 25;
+    if (nextY + 12 > 275) {
+      nextY = addStyledQuotationPage(doc);
     }
     doc.setFillColor(255, 253, 200);
     doc.roundedRect(15, nextY, 180, 8.5, 1.5, 1.5, 'F');
@@ -1075,12 +1336,13 @@ export const calculatePdfReport = async (event, dataList, companyProfile, lang =
     renderTable(doc, {
       head: tableHeaders,
       body: tableBody.length ? tableBody : [['General Provisions', 'Provisions', '1 batch', formatCurrencyValue(0, curr), formatCurrencyValue(0, curr), 'Local Supplier']],
-      startY: hasVenue ? 72 : 66,
+      startY: tableStartY,
       theme: 'grid',
+      showHead: 'everyPage',
       headStyles: { fillColor: maroonColor, textColor: [255, 255, 255], fontStyle: 'bold', fontSize: 9, halign: 'left' },
-      styles: { fontSize: 8.5, cellPadding: 2.5, textColor: [30, 30, 30] },
+      styles: { fontSize: 8.5, cellPadding: 2.5, textColor: [30, 30, 30], overflow: 'linebreak' },
       alternateRowStyles: { fillColor: [253, 248, 237] },
-      margin: { left: 15, right: 15 },
+      margin: { left: 15, right: 15, top: 26, bottom: 24 },
       columnStyles: {
         0: { cellWidth: 38 },
         1: { cellWidth: 22 },
@@ -1088,26 +1350,35 @@ export const calculatePdfReport = async (event, dataList, companyProfile, lang =
         3: { cellWidth: 20, halign: 'right' },
         4: { cellWidth: 25, halign: 'right' },
         5: { cellWidth: 50 }
+      },
+      willDrawPage: (data) => {
+        if (data.pageNumber > 1) {
+          drawParchmentFill(doc);
+        }
       }
     });
 
-    const finalY = doc.lastAutoTable?.finalY || doc.previousAutoTable?.finalY || 95;
+    const finalY = doc.lastAutoTable?.finalY || doc.previousAutoTable?.finalY || (tableStartY + 35);
     const totalMaterialsCost = safeDataList.reduce((sum, item) => sum + (item.totalCost || 0), 0);
 
+    let summaryY = finalY + 4;
+    if (summaryY + 18 > 272) {
+      summaryY = addStyledQuotationPage(doc);
+    }
+
     doc.setFillColor(253, 248, 237);
-    doc.roundedRect(95, finalY + 4, 100, 14, 2, 2, 'F');
+    doc.roundedRect(95, summaryY, 100, 14, 2, 2, 'F');
     doc.setDrawColor(210, 180, 130);
-    doc.roundedRect(95, finalY + 4, 100, 14, 2, 2, 'D');
+    doc.roundedRect(95, summaryY, 100, 14, 2, 2, 'D');
 
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(9.5);
     doc.setTextColor(...maroonColor);
-    doc.text('TOTAL ESTIMATED MATERIALS BUDGET:', 99, finalY + 12);
-    doc.text(formatCurrencyValue(totalMaterialsCost, curr), 190, finalY + 12, { align: 'right' });
+    doc.text('TOTAL ESTIMATED MATERIALS BUDGET:', 99, summaryY + 8.5);
+    doc.text(formatCurrencyValue(totalMaterialsCost, curr), 190, summaryY + 8.5, { align: 'right' });
   }
 
   // Dynamic Terms page addition ONLY if explicit terms content is provided
-  const pageHeight = 297;
   const page2Bg = menuTemplateAssets.page4Terms;
   if (ev.terms && page2Bg && typeof page2Bg === 'string' && page2Bg.length > 50) {
     doc.addPage();
@@ -1117,8 +1388,8 @@ export const calculatePdfReport = async (event, dataList, companyProfile, lang =
   const totalPages = doc.internal.getNumberOfPages();
   for (let p = 1; p <= totalPages; p++) {
     doc.setPage(p);
-    if (p > 1 && !ev.terms) {
-      drawQuotationPageFrame(doc, p);
+    if (!(ev.terms && p === totalPages)) {
+      drawBordersAndContinuationHeader(doc, p);
     }
     doc.setDrawColor(210, 180, 130);
     doc.setLineWidth(0.4);
@@ -3406,27 +3677,39 @@ export const generateGatePassPdf = (event, gatePassData, companyProfile) => {
   const primaryColor = [156, 21, 25];
   const accentColor = [210, 172, 103];
 
+  const cpName = (companyProfile?.name || 'K R ANANTH MAYIA CATERERS').toUpperCase();
+  const cpPhone = companyProfile?.phone || '+91 90191 64761';
+  const cpAddr = companyProfile?.address || '';
+  const cpGstin = companyProfile?.gstin || '';
+
   doc.setFillColor(...primaryColor);
-  doc.rect(0, 0, 210, 36, 'F');
+  doc.rect(0, 0, 210, 38, 'F');
 
   doc.setTextColor(255, 255, 255);
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(18);
-  doc.text(companyProfile.name.toUpperCase(), 15, 16);
+  doc.setFontSize(14.5);
+  doc.splitTextToSize(cpName, 118).slice(0, 1).forEach(ln => {
+    doc.text(ln, 15, 14);
+  });
   
-  doc.setFontSize(9);
+  doc.setFontSize(8);
   doc.setFont('helvetica', 'italic');
-  doc.text(`Phone: ${companyProfile.phone} | Address: ${companyProfile.address}`, 15, 23);
-  doc.text(`GSTIN: ${companyProfile.gstin}`, 15, 29);
+  let gpHeaderY = 20.5;
+  doc.splitTextToSize(`Phone: ${cpPhone} | Address: ${cpAddr}`, 118).slice(0, 2).forEach(ln => {
+    doc.text(ln, 15, gpHeaderY);
+    gpHeaderY += 4.2;
+  });
+  doc.setFont('helvetica', 'bold');
+  doc.text(`GSTIN: ${cpGstin}`, 15, Math.max(32, gpHeaderY + 1));
 
   doc.setFillColor(...accentColor);
-  doc.rect(140, 10, 58, 16, 'F');
+  doc.rect(140, 10, 58, 17, 'F');
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(11);
+  doc.setFontSize(10.5);
   doc.setTextColor(0, 0, 0);
-  doc.text('MATERIAL GATE PASS', 143, 17);
-  doc.setFontSize(8.5);
-  doc.text(`NO: ${gatePassData.gatePassNo || ('GP-' + event.id)}`, 143, 23);
+  doc.text('MATERIAL GATE PASS', 169, 17, { align: 'center' });
+  doc.setFontSize(8.2);
+  doc.text(`NO: ${gatePassData.gatePassNo || ('GP-' + event.id)}`, 169, 23.5, { align: 'center' });
 
   doc.setTextColor(30, 30, 30);
   doc.setFontSize(9.5);

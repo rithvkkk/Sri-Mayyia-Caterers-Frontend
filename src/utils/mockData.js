@@ -137,7 +137,19 @@ export const initialLaborRates = [
   { id: 'l2', type: 'Waiter / Service Staff', rate: 900 },
   { id: 'l3', type: 'Bartender / Mixologist', rate: 1600 },
   { id: 'l4', type: 'Kitchen Helper', rate: 750 },
-  { id: 'l5', type: 'Utility Cleaner', rate: 650 }
+  { id: 'l5', type: 'Utility Cleaner', rate: 650 },
+  { id: 'l6', type: 'Head Cook', rate: 3500 },
+  { id: 'l7', type: 'Assistant Cook', rate: 2200 },
+  { id: 'l8', type: 'Sweet Master', rate: 2500 },
+  { id: 'l9', type: 'Sweet Assistant', rate: 1500 },
+  { id: 'l10', type: 'Management', rate: 1800 },
+  { id: 'l11', type: 'Grinders', rate: 1200 },
+  { id: 'l12', type: 'Cutting and Supply', rate: 1000 },
+  { id: 'l13', type: 'Loaders', rate: 900 },
+  { id: 'l14', type: 'Cleaners', rate: 700 },
+  { id: 'l15', type: 'Ladies Supply', rate: 1100 },
+  { id: 'l16', type: 'Coffee Duty', rate: 1200 },
+  { id: 'l17', type: 'Rotti', rate: 1400 }
 ];
 
 export const initialAgencies = [

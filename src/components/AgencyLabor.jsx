@@ -23,20 +23,26 @@ import {
   Upload,
   Download,
   FileSpreadsheet,
-  AlertTriangle
+  AlertTriangle,
+  Eye
 } from 'lucide-react';
 
 const AgencyLabor = () => {
   const {
     currentRole,
+    currentUser,
     events,
     updateEvent,
+    saveEventLaborAllocations,
     agencies,
     addAgency,
     updateAgency,
     deleteAgency,
     laborRates,
     setLaborRates,
+    addLaborRate,
+    updateLaborRate,
+    deleteLaborRate,
     labourWorkers,
     addLabourWorker,
     updateLabourWorker,
@@ -77,8 +83,15 @@ const AgencyLabor = () => {
         }
       });
     }
+    if (Array.isArray(laborRates)) {
+      laborRates.forEach(r => {
+        if (r?.type && !list.includes(r.type)) {
+          list.push(r.type);
+        }
+      });
+    }
     return list;
-  }, [labourCategories]);
+  }, [labourCategories, laborRates]);
 
   const availableCategoryFilterOptions = React.useMemo(() => {
     const list = [...availableLabourCategories];
@@ -95,12 +108,27 @@ const AgencyLabor = () => {
 
   const [activeSubTab, setActiveSubTab] = useState('directory'); // 'directory' | 'attendance' | 'roster' | 'payouts' | 'agencies'
   
-  // Selection states for Event Roster
+  // Selection states for Event Roster (Direct Worker Directory Assignment)
   const [selectedEventId, setSelectedEventId] = useState(events[0]?.id || '');
-  const [selectedAgencyId, setSelectedAgencyId] = useState(agencies[0]?.id || '');
-  const [selectedLaborType, setSelectedLaborType] = useState(laborRates[0]?.type || '');
-  const [workerCount, setWorkerCount] = useState('10');
-  const [shiftCount, setShiftCount] = useState('1');
+  const [rosterWorkerSearch, setRosterWorkerSearch] = useState('');
+  const [rosterCategoryFilter, setRosterCategoryFilter] = useState('All');
+  const [rosterAvailabilityFilter, setRosterAvailabilityFilter] = useState('All');
+  const [selectedWorkerIds, setSelectedWorkerIds] = useState([]);
+  const [rosterShiftDate, setRosterShiftDate] = useState(events[0]?.date || new Date().toISOString().split('T')[0]);
+  const [rosterShiftName, setRosterShiftName] = useState('Full Day');
+  const [rosterRoleOverride, setRosterRoleOverride] = useState('__WORKER_DEFAULT__');
+  const [rosterShiftCount, setRosterShiftCount] = useState('1');
+  const [rosterCustomRate, setRosterCustomRate] = useState('');
+  const [rosterError, setRosterError] = useState('');
+  const [rosterSuccess, setRosterSuccess] = useState('');
+
+  // Allocation Edit & Audit View Modals
+  const [editingAllocation, setEditingAllocation] = useState(null); // { index, data }
+  const [viewingAllocation, setViewingAllocation] = useState(null);
+
+  // Master Rate Card Add/Edit State
+  const [newRateForm, setNewRateForm] = useState({ type: '', rate: '' });
+  const [editingRateId, setEditingRateId] = useState(null);
 
   // Search & Filter
   const [searchWorkerTerm, setSearchWorkerTerm] = useState('');
@@ -563,59 +591,413 @@ const AgencyLabor = () => {
     });
   };
 
-  // Event Roster Add
-  const handleAddLaborToEvent = (e) => {
-    e.preventDefault();
-    if (!currentEvent || !selectedAgencyId || !selectedLaborType) return;
+  // Keep rosterShiftDate aligned when selectedEventId changes
+  React.useEffect(() => {
+    if (currentEvent?.date) {
+      setRosterShiftDate(currentEvent.date);
+    }
+    setSelectedWorkerIds([]);
+    setRosterError('');
+  }, [selectedEventId]);
 
-    const agencyObj = agencies.find(a => a.id === selectedAgencyId);
-    const rateObj = laborRates.find(l => l.type === selectedLaborType);
-    if (!agencyObj || !rateObj) return;
-
-    const count = parseInt(workerCount, 10) || 0;
-    const shifts = parseInt(shiftCount, 10) || 0;
-    const totalPayout = count * shifts * rateObj.rate;
-
-    const newAllocation = {
-      agencyId: selectedAgencyId,
-      laborType: selectedLaborType,
-      count,
-      shifts,
-      totalPayout,
-      status: 'Pending'
-    };
-
-    const updatedEvent = {
-      ...currentEvent,
-      laborAllocations: [...(currentEvent.laborAllocations || []), newAllocation]
-    };
-
-    updateEvent(updatedEvent);
-    setTimeout(() => refreshEventTotals(selectedEventId), 50);
-
-    setWorkerCount('10');
-    setShiftCount('1');
+  // Resolve standard rate for a worker / category from Labour Rate Master or Worker Directory
+  const getRateForRoleOrWorker = (worker, overrideRole = '__WORKER_DEFAULT__') => {
+    const roleName = (overrideRole && overrideRole !== '__WORKER_DEFAULT__')
+      ? overrideRole
+      : (worker?.category || worker?.labourCategory || worker?.role || '');
+    const matchedMaster = (laborRates || []).find(
+      lr => String(lr.type || '').trim().toLowerCase() === String(roleName).trim().toLowerCase()
+    );
+    if (overrideRole && overrideRole !== '__WORKER_DEFAULT__' && matchedMaster) {
+      return Number(matchedMaster.rate) || Number(worker?.dailyRate) || 900;
+    }
+    if (worker && worker.dailyRate !== undefined && !isNaN(Number(worker.dailyRate))) {
+      return Number(worker.dailyRate);
+    }
+    return matchedMaster ? Number(matchedMaster.rate) : 900;
   };
 
-  const handleRemoveLabor = (index) => {
+  // Count active allocations across all active events for a worker
+  const getWorkerActiveAllocationCount = (workerId) => {
+    if (!workerId) return 0;
+    let count = 0;
+    (events || []).forEach(ev => {
+      if (ev.status === 'Cancelled') return;
+      (ev.laborAllocations || []).forEach(a => {
+        if (a && String(a.workerId || '') === String(workerId) && a.status !== 'Cancelled') {
+          count += 1;
+        }
+      });
+    });
+    return count;
+  };
+
+  // Check worker availability and scheduling conflicts for a given event, date, and shift slot
+  const checkWorkerAvailability = (worker, targetEventId, targetDate, targetShiftName) => {
+    if (!worker) return { available: false, reason: 'Invalid worker', conflictType: 'invalid' };
+    if (worker.status === 'On Leave' || worker.status === 'Inactive') {
+      return { available: false, reason: worker.status, conflictType: 'status' };
+    }
+    const cleanTargetDate = targetDate || currentEvent?.date || '';
+    const cleanTargetShift = String(targetShiftName || 'Full Day').trim().toLowerCase();
+
+    let sameDayDifferentShiftNote = '';
+    for (const ev of (events || [])) {
+      if (!ev || ev.status === 'Cancelled') continue;
+      for (const alloc of (ev.laborAllocations || [])) {
+        if (!alloc || alloc.status === 'Cancelled' || String(alloc.workerId || '') !== String(worker.id)) continue;
+        const allocDate = alloc.shiftDate || ev.date || '';
+        const allocShift = String(alloc.shiftName || 'Full Day').trim().toLowerCase();
+
+        if (String(ev.id) === String(targetEventId)) {
+          if (allocDate === cleanTargetDate && allocShift === cleanTargetShift) {
+            return {
+              available: false,
+              reason: `Already Assigned (${alloc.shiftName || 'Full Day'})`,
+              conflictType: 'duplicate'
+            };
+          }
+          if (allocDate === cleanTargetDate) {
+            sameDayDifferentShiftNote = `Also on ${alloc.shiftName || 'other shift'}`;
+          }
+        } else if (allocDate === cleanTargetDate) {
+          const isOverlapping =
+            cleanTargetShift === 'full day' ||
+            allocShift === 'full day' ||
+            cleanTargetShift === 'double shift' ||
+            allocShift === 'double shift' ||
+            cleanTargetShift === allocShift;
+          if (isOverlapping) {
+            return {
+              available: false,
+              reason: `Conflict: ${ev.id} (${alloc.shiftName || 'Full Day'})`,
+              conflictType: 'schedule'
+            };
+          }
+          sameDayDifferentShiftNote = `Booked ${ev.id} (${alloc.shiftName})`;
+        }
+      }
+    }
+    return {
+      available: true,
+      note: sameDayDifferentShiftNote || 'Available',
+      conflictType: null
+    };
+  };
+
+  // Resolve live Attendance Status for an allocated row
+  const getAllocationAttendanceStatus = (alloc, eventId) => {
+    if (alloc?.workerId) {
+      const matchedLog = (labourAttendance || []).find(log =>
+        String(log.workerId) === String(alloc.workerId) &&
+        String(log.eventId) === String(eventId) &&
+        (!alloc.shiftDate || !log.date || log.date === alloc.shiftDate)
+      );
+      if (matchedLog) return matchedLog.status || 'Present';
+      return alloc.attendanceStatus || 'Pending';
+    }
+    return alloc?.status === 'Paid' ? 'Verified (Agency)' : (alloc?.attendanceStatus || 'Agency Pool');
+  };
+
+  // Filtered Workers for Event Roster Selection
+  const filteredRosterWorkers = React.useMemo(() => {
+    const q = (rosterWorkerSearch || '').trim().toLowerCase();
+    return (labourWorkers || []).filter(w => {
+      const wCat = w.category || w.labourCategory || '';
+      const wPhone = w.phone || w.phoneNumber || '';
+      const wSecPhone = w.secondaryPhone || w.secondaryPhoneNumber || '';
+      const matchesSearch = !q ||
+        (w.name && w.name.toLowerCase().includes(q)) ||
+        (w.id && String(w.id).toLowerCase().includes(q)) ||
+        (wCat && wCat.toLowerCase().includes(q)) ||
+        (w.role && w.role.toLowerCase().includes(q)) ||
+        (wPhone && String(wPhone).toLowerCase().includes(q)) ||
+        (wSecPhone && String(wSecPhone).toLowerCase().includes(q));
+      const matchesCat = rosterCategoryFilter === 'All' || wCat === rosterCategoryFilter || w.role === rosterCategoryFilter;
+      if (!matchesSearch || !matchesCat) return false;
+      if (rosterAvailabilityFilter === 'Available') {
+        return checkWorkerAvailability(w, selectedEventId, rosterShiftDate, rosterShiftName).available;
+      }
+      return true;
+    });
+  }, [labourWorkers, rosterWorkerSearch, rosterCategoryFilter, rosterAvailabilityFilter, events, selectedEventId, rosterShiftDate, rosterShiftName]);
+
+  const toggleRosterWorkerSelection = (worker) => {
+    const avail = checkWorkerAvailability(worker, selectedEventId, rosterShiftDate, rosterShiftName);
+    if (!avail.available) {
+      setRosterError(`Cannot select ${worker.name}: ${avail.reason}`);
+      return;
+    }
+    setRosterError('');
+    setSelectedWorkerIds(prev =>
+      prev.includes(worker.id) ? prev.filter(id => id !== worker.id) : [...prev, worker.id]
+    );
+  };
+
+  // Selected workers preview & live wage calculation: Number of Workers × Number of Shifts × Rate Per Shift
+  const selectedRosterWorkers = React.useMemo(() => {
+    const shiftsNum = Math.max(0.5, parseFloat(rosterShiftCount) || 1);
+    const hasCustomRate = rosterCustomRate !== '' && !isNaN(Number(rosterCustomRate)) && Number(rosterCustomRate) >= 0;
+    const customRateVal = hasCustomRate ? Number(rosterCustomRate) : null;
+
+    return selectedWorkerIds
+      .map(id => labourWorkers.find(w => w.id === id))
+      .filter(Boolean)
+      .map(w => {
+        const defaultRate = getRateForRoleOrWorker(w, rosterRoleOverride);
+        const appliedRate = customRateVal !== null ? customRateVal : defaultRate;
+        const wage = Math.round((1 * shiftsNum * appliedRate) * 100) / 100;
+        return {
+          worker: w,
+          staffingRole: rosterRoleOverride !== '__WORKER_DEFAULT__'
+            ? rosterRoleOverride
+            : (w.category || w.labourCategory || w.role || 'General Staff'),
+          defaultRate,
+          appliedRate,
+          isRateEdited: customRateVal !== null && customRateVal !== defaultRate,
+          shiftsNum,
+          wage
+        };
+      });
+  }, [selectedWorkerIds, labourWorkers, rosterShiftCount, rosterCustomRate, rosterRoleOverride, laborRates]);
+
+  const totalSelectedRosterWage = selectedRosterWorkers.reduce((sum, item) => sum + item.wage, 0);
+
+  // Event Roster Add (From Worker Directory)
+  const handleAddLaborToEvent = async (e) => {
+    e.preventDefault();
+    if (!currentEvent) return;
+    setRosterError('');
+    setRosterSuccess('');
+
+    if (selectedRosterWorkers.length === 0) {
+      setRosterError('Please select at least one worker from the Worker Directory.');
+      return;
+    }
+
+    const shifts = parseFloat(rosterShiftCount) || 0;
+    if (shifts <= 0) {
+      setRosterError('Number of shifts must be greater than zero.');
+      return;
+    }
+
+    const shiftDate = rosterShiftDate || currentEvent.date || new Date().toISOString().split('T')[0];
+    const shiftName = rosterShiftName || 'Full Day';
+
+    // Validate availability & duplicate check right before saving
+    for (const item of selectedRosterWorkers) {
+      const check = checkWorkerAvailability(item.worker, currentEvent.id, shiftDate, shiftName);
+      if (!check.available) {
+        setRosterError(`Allocation conflict for ${item.worker.name} (${item.worker.id}): ${check.reason}`);
+        return;
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    const actor = currentUser || currentRole || 'Admin';
+
+    const newAllocations = selectedRosterWorkers.map(item => ({
+      id: `alloc_${Date.now()}_${item.worker.id}_${Math.random().toString(36).slice(2, 6)}`,
+      allocationType: 'Worker',
+      workerId: item.worker.id,
+      workerName: item.worker.name,
+      labourCategory: item.worker.category || item.worker.labourCategory || item.worker.role || 'General Staff',
+      agencyId: '',
+      laborType: item.staffingRole,
+      shiftDate,
+      shiftName,
+      count: 1,
+      shifts: item.shiftsNum,
+      ratePerShift: item.appliedRate,
+      defaultRatePerShift: item.defaultRate,
+      adjustmentAmount: 0,
+      adjustmentNotes: '',
+      totalPayout: item.wage,
+      attendanceStatus: 'Pending',
+      status: 'Pending',
+      auditHistory: [
+        {
+          timestamp: nowIso,
+          action: item.isRateEdited ? 'Allocated with Manual Rate' : 'Allocated',
+          changedBy: actor,
+          previousRate: item.defaultRate,
+          newRate: item.appliedRate,
+          previousShifts: 0,
+          newShifts: item.shiftsNum,
+          previousTotal: 0,
+          newTotal: item.wage,
+          reason: item.isRateEdited ? 'Custom rate entered during allocation' : 'Assigned from Worker Directory'
+        }
+      ]
+    }));
+
+    const combinedAllocations = [...(currentEvent.laborAllocations || []), ...newAllocations];
+
+    try {
+      if (typeof saveEventLaborAllocations === 'function') {
+        await saveEventLaborAllocations(currentEvent.id, combinedAllocations);
+      } else {
+        await updateEvent({ ...currentEvent, laborAllocations: combinedAllocations });
+      }
+      setTimeout(() => refreshEventTotals(selectedEventId), 50);
+      setRosterSuccess(`Allocated ${newAllocations.length} worker(s) to ${shiftName} (${shiftDate}) successfully.`);
+      setSelectedWorkerIds([]);
+      setRosterCustomRate('');
+      setRosterShiftCount('1');
+      setTimeout(() => setRosterSuccess(''), 4000);
+    } catch (err) {
+      setRosterError(err.message || 'Failed to allocate workers.');
+    }
+  };
+
+  const handleSaveEditedAllocation = async (e) => {
+    e.preventDefault();
+    if (!editingAllocation || !currentEvent) return;
+    const { index, data } = editingAllocation;
+    const existing = currentEvent.laborAllocations[index];
+    if (!existing) return;
+
+    const countNum = Math.max(1, parseInt(data.count, 10) || 1);
+    const shiftsNum = Math.max(0.5, parseFloat(data.shifts) || 1);
+    const rateNum = Math.max(0, parseFloat(data.ratePerShift) || 0);
+    const adjNum = parseFloat(data.adjustmentAmount) || 0;
+    const newTotal = Math.round(((countNum * shiftsNum * rateNum) + adjNum) * 100) / 100;
+
+    const auditEntry = {
+      timestamp: new Date().toISOString(),
+      action: 'Edited Allocation',
+      changedBy: currentUser || currentRole || 'Admin',
+      previousRate: Number(existing.ratePerShift || 0),
+      newRate: rateNum,
+      previousShifts: Number(existing.shifts || 1),
+      newShifts: shiftsNum,
+      previousTotal: Number(existing.totalPayout || 0),
+      newTotal,
+      reason: data.editReason || data.adjustmentNotes || 'Manual allocation / rate update'
+    };
+
+    const updatedAlloc = {
+      ...existing,
+      laborType: data.laborType || existing.laborType,
+      shiftDate: data.shiftDate || existing.shiftDate || currentEvent.date,
+      shiftName: data.shiftName || existing.shiftName || 'Full Day',
+      count: countNum,
+      shifts: shiftsNum,
+      ratePerShift: rateNum,
+      defaultRatePerShift: existing.defaultRatePerShift || Number(existing.ratePerShift || rateNum),
+      adjustmentAmount: adjNum,
+      adjustmentNotes: data.adjustmentNotes || '',
+      totalPayout: newTotal,
+      auditHistory: [...(existing.auditHistory || []), auditEntry]
+    };
+
+    const nextList = currentEvent.laborAllocations.map((alloc, i) => i === index ? updatedAlloc : alloc);
+    try {
+      if (typeof saveEventLaborAllocations === 'function') {
+        await saveEventLaborAllocations(currentEvent.id, nextList);
+      } else {
+        await updateEvent({ ...currentEvent, laborAllocations: nextList });
+      }
+      setTimeout(() => refreshEventTotals(selectedEventId), 50);
+      setEditingAllocation(null);
+    } catch (err) {
+      alert(err.message || 'Failed to update allocation');
+    }
+  };
+
+  const handleRemoveLabor = async (index) => {
     if (!hasWriteAccess || !currentEvent) return;
     const updatedAllocations = currentEvent.laborAllocations.filter((_, idx) => idx !== index);
-    const updatedEvent = { ...currentEvent, laborAllocations: updatedAllocations };
-    updateEvent(updatedEvent);
+    if (typeof saveEventLaborAllocations === 'function') {
+      await saveEventLaborAllocations(currentEvent.id, updatedAllocations);
+    } else {
+      await updateEvent({ ...currentEvent, laborAllocations: updatedAllocations });
+    }
     setTimeout(() => refreshEventTotals(selectedEventId), 50);
   };
 
-  const handleUpdateStatus = (index, newStatus) => {
-    if (!hasWriteAccess || !currentEvent) return;
-    const updatedAllocations = currentEvent.laborAllocations.map((alloc, idx) =>
-      idx === index ? { ...alloc, status: newStatus } : alloc
+  const handleUpdateStatus = async (index, newStatus, targetEventObj = currentEvent) => {
+    if (!hasWriteAccess || !targetEventObj) return;
+    const existing = targetEventObj.laborAllocations[index];
+    const updatedAllocations = targetEventObj.laborAllocations.map((alloc, idx) =>
+      idx === index
+        ? {
+            ...alloc,
+            status: newStatus,
+            auditHistory: [
+              ...(alloc.auditHistory || []),
+              {
+                timestamp: new Date().toISOString(),
+                action: `Status Changed to ${newStatus}`,
+                changedBy: currentUser || currentRole || 'Admin',
+                previousTotal: Number(alloc.totalPayout || 0),
+                newTotal: Number(alloc.totalPayout || 0),
+                reason: `Audit status updated from ${alloc.status} to ${newStatus}`
+              }
+            ]
+          }
+        : alloc
     );
-    const updatedEvent = { ...currentEvent, laborAllocations: updatedAllocations };
-    updateEvent(updatedEvent);
-    setTimeout(() => refreshEventTotals(selectedEventId), 50);
+    if (typeof saveEventLaborAllocations === 'function') {
+      await saveEventLaborAllocations(targetEventObj.id, updatedAllocations);
+    } else {
+      await updateEvent({ ...targetEventObj, laborAllocations: updatedAllocations });
+    }
+    setTimeout(() => refreshEventTotals(targetEventObj.id), 50);
   };
 
-  // Filtered Workers
+  // Mark attendance for all pending allocated workers in the selected event at once
+  const handleMarkAllAllocatedAttendance = async () => {
+    if (!hasWriteAccess || !currentEvent) return;
+    const allocs = (currentEvent.laborAllocations || []).filter(a => a && a.workerId && a.status !== 'Cancelled');
+    if (allocs.length === 0) return;
+
+    const toCreate = [];
+    allocs.forEach((alloc, idx) => {
+      const targetDate = alloc.shiftDate || currentEvent.date || new Date().toISOString().split('T')[0];
+      const alreadyLogged = (labourAttendance || []).some(log =>
+        String(log.workerId) === String(alloc.workerId) &&
+        String(log.eventId) === String(currentEvent.id) &&
+        log.date === targetDate
+      );
+      if (!alreadyLogged) {
+        const rateNum = Number(alloc.ratePerShift) || 900;
+        const shiftsNum = Number(alloc.shifts) || 1;
+        toCreate.push({
+          id: `att_roster_${Date.now()}_${idx}`,
+          workerId: alloc.workerId,
+          workerName: alloc.workerName || 'Staff Member',
+          date: targetDate,
+          eventId: currentEvent.id,
+          eventName: `${currentEvent.id} - ${currentEvent.customer?.name || ''}`,
+          shiftType: alloc.shiftName || 'Full Day',
+          shifts: shiftsNum,
+          dailyRate: rateNum,
+          totalWage: Math.round((shiftsNum * rateNum) * 100) / 100,
+          status: 'Present',
+          notes: `Logged from Event Shift Roster (${alloc.laborType})`
+        });
+      }
+    });
+
+    if (toCreate.length === 0) {
+      setRosterSuccess('Attendance is already logged for all allocated workers on this event.');
+      setTimeout(() => setRosterSuccess(''), 3000);
+      return;
+    }
+
+    await batchAddLabourAttendance(toCreate);
+    const nextAllocs = (currentEvent.laborAllocations || []).map(a =>
+      a.workerId ? { ...a, attendanceStatus: 'Present' } : a
+    );
+    if (typeof saveEventLaborAllocations === 'function') {
+      await saveEventLaborAllocations(currentEvent.id, nextAllocs);
+    }
+    setRosterSuccess(`Logged Present attendance for ${toCreate.length} allocated worker(s).`);
+    setTimeout(() => setRosterSuccess(''), 3500);
+  };
+
+  // Filtered Workers (supports name, Worker ID, category, role, and phone)
   const filteredWorkers = labourWorkers.filter(w => {
     const q = (searchWorkerTerm || '').trim().toLowerCase();
     const wCat = w.category || w.labourCategory || '';
@@ -623,6 +1005,7 @@ const AgencyLabor = () => {
     const wSecPhone = w.secondaryPhone || w.secondaryPhoneNumber || '';
     const matchesSearch = !q ||
       (w.name && w.name.toLowerCase().includes(q)) ||
+      (w.id && String(w.id).toLowerCase().includes(q)) ||
       (wPhone && String(wPhone).includes(q)) ||
       (wSecPhone && String(wSecPhone).includes(q)) ||
       (wCat && wCat.toLowerCase().includes(q)) ||
@@ -822,7 +1205,7 @@ const AgencyLabor = () => {
               <Search size={18} style={{ color: 'var(--text-secondary)', flexShrink: 0 }} />
               <input
                 type="text"
-                placeholder="Search staff by name or phone..."
+                placeholder="Search by name, Worker ID, category, or phone..."
                 value={searchWorkerTerm}
                 onChange={(e) => setSearchWorkerTerm(e.target.value)}
                 style={{ border: 'none', background: 'transparent', outline: 'none', width: '100%', color: 'var(--text-primary)', fontSize: '0.9rem' }}
@@ -885,12 +1268,14 @@ const AgencyLabor = () => {
                     <th>Employment Type</th>
                     <th>Daily Shift Rate</th>
                     <th>Advance Paid</th>
-                    <th>Status</th>
+                    <th>Status / Availability</th>
                     {hasWriteAccess && <th style={{ textAlign: 'right' }}>Actions</th>}
                   </tr>
                 </thead>
                 <tbody>
-                  {filteredWorkers.map(w => (
+                  {filteredWorkers.map(w => {
+                    const allocCount = getWorkerActiveAllocationCount(w.id);
+                    return (
                     <tr key={w.id}>
                       <td>
                         <div style={{ fontWeight: 600, color: 'var(--text-primary)' }}>{w.name}</div>
@@ -939,11 +1324,21 @@ const AgencyLabor = () => {
                         )}
                       </td>
                       <td>
-                        {w.status === 'Active' ? (
-                          <span className="badge badge-success">Active</span>
-                        ) : (
-                          <span className="badge badge-warning">{w.status}</span>
-                        )}
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '0.2rem', alignItems: 'flex-start' }}>
+                          {w.status === 'Active' ? (
+                            <span className="badge badge-success">Active</span>
+                          ) : (
+                            <span className="badge badge-warning">{w.status}</span>
+                          )}
+                          {w.status === 'Active' && (
+                            <span
+                              className={`badge ${allocCount > 0 ? 'badge-info' : 'badge-success'}`}
+                              style={{ fontSize: '0.68rem', opacity: 0.9 }}
+                            >
+                              {allocCount > 0 ? `Allocated (${allocCount} shift${allocCount > 1 ? 's' : ''})` : 'Available'}
+                            </span>
+                          )}
+                        </div>
                       </td>
                       {hasWriteAccess && (
                         <td style={{ textAlign: 'right' }}>
@@ -970,7 +1365,8 @@ const AgencyLabor = () => {
                         </td>
                       )}
                     </tr>
-                  ))}
+                    );
+                  })}
                   {filteredWorkers.length === 0 && (
                     <tr>
                       <td colSpan={hasWriteAccess ? 9 : 8} style={{ textAlign: 'center', padding: '2rem', color: 'var(--text-secondary)' }}>
@@ -1260,47 +1656,484 @@ const AgencyLabor = () => {
       {/* SUB TAB 3: EVENT SHIFT ROSTER */}
       {activeSubTab === 'roster' && (
         <div>
-          <div style={{ marginBottom: '1.25rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <h2 style={{ fontSize: '1.25rem', margin: 0 }}>Select Active Event for Staff Allocation</h2>
+          <div style={{ marginBottom: '1.25rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem' }}>
+            <div>
+              <h2 style={{ fontSize: '1.25rem', margin: 0 }}>Event Shift Allocations (Worker Directory)</h2>
+              <p style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', margin: '0.2rem 0 0 0' }}>
+                Assign registered workers directly from Worker Directory, prevent shift conflicts, track attendance, and compute wages automatically.
+              </p>
+            </div>
             <select
               value={selectedEventId}
               onChange={(e) => setSelectedEventId(e.target.value)}
               style={{ padding: '0.5rem 1rem', borderRadius: '6px', border: '1px solid var(--border-color)', background: 'var(--bg-card)', color: 'var(--text-primary)', fontWeight: 600 }}
             >
               {events.map(e => (
-                <option key={e.id} value={e.id}>{e.id} - {e.customer.name} ({e.eventType})</option>
+                <option key={e.id} value={e.id}>{e.id} - {e.customer?.name || 'Client'} ({e.eventType})</option>
               ))}
             </select>
           </div>
 
           {currentEvent ? (
-            <div className={`responsive-grid ${hasWriteAccess ? 'two-cols-left-heavier' : ''}`}>
-              {/* Roster Table */}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
+              {/* Top Assignment Panel: Worker Directory Multi-Select + Shift Config */}
+              {hasWriteAccess && (
+                <div className="glass-card">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem', flexWrap: 'wrap', gap: '0.5rem' }}>
+                    <h3 style={{ fontSize: '1.1rem', margin: 0, display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                      <UserCheck size={18} className="accent-text" />
+                      <span>Assign Workers from Worker Directory</span>
+                    </h3>
+                    <span className="badge badge-info" style={{ fontSize: '0.75rem' }}>
+                      Event Date: {currentEvent.date} | Total Allocated Cost: {formatCurrency((currentEvent.laborAllocations || []).filter(a => a.status !== 'Cancelled').reduce((s, a) => s + (Number(a.totalPayout) || 0), 0))}
+                    </span>
+                  </div>
+
+                  {rosterError && (
+                    <div style={{ color: '#b91c1c', background: '#fef2f2', border: '1px solid #fecaca', padding: '0.65rem 0.9rem', borderRadius: '8px', fontSize: '0.85rem', marginBottom: '1rem', display: 'flex', alignItems: 'center', gap: '0.5rem', fontWeight: 600 }}>
+                      <AlertTriangle size={16} />
+                      <span>{rosterError}</span>
+                    </div>
+                  )}
+
+                  {rosterSuccess && (
+                    <div style={{ color: '#047857', background: '#ecfdf5', border: '1px solid #a7f3d0', padding: '0.65rem 0.9rem', borderRadius: '8px', fontSize: '0.85rem', marginBottom: '1rem', display: 'flex', alignItems: 'center', gap: '0.5rem', fontWeight: 600 }}>
+                      <CheckCircle2 size={16} />
+                      <span>{rosterSuccess}</span>
+                    </div>
+                  )}
+
+                  <form onSubmit={handleAddLaborToEvent} className="responsive-grid two-cols" style={{ gap: '1.25rem', alignItems: 'start' }}>
+                    {/* Left Column: Search & Multi-Select Worker Directory */}
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+                      <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', background: 'rgba(255, 255, 255, 0.75)', padding: '0.4rem 0.7rem', borderRadius: '8px', border: '1px solid var(--border-color)', flex: '1 1 200px' }}>
+                          <Search size={15} style={{ color: 'var(--text-secondary)', flexShrink: 0 }} />
+                          <input
+                            type="text"
+                            placeholder="Search worker name, ID, category, or phone..."
+                            value={rosterWorkerSearch}
+                            onChange={e => setRosterWorkerSearch(e.target.value)}
+                            style={{ border: 'none', background: 'transparent', outline: 'none', width: '100%', fontSize: '0.84rem', color: 'var(--text-primary)' }}
+                          />
+                          {rosterWorkerSearch && (
+                            <button type="button" onClick={() => setRosterWorkerSearch('')} style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'var(--text-secondary)', padding: 0 }}>
+                              <LucideX size={14} />
+                            </button>
+                          )}
+                        </div>
+
+                        <select
+                          value={rosterCategoryFilter}
+                          onChange={e => setRosterCategoryFilter(e.target.value)}
+                          style={{ padding: '0.4rem 0.6rem', borderRadius: '6px', border: '1px solid var(--border-color)', background: 'var(--bg-card)', fontSize: '0.8rem' }}
+                        >
+                          <option value="All">All Categories</option>
+                          {availableCategoryFilterOptions.map(cat => (
+                            <option key={cat} value={cat}>{cat}</option>
+                          ))}
+                        </select>
+
+                        <select
+                          value={rosterAvailabilityFilter}
+                          onChange={e => setRosterAvailabilityFilter(e.target.value)}
+                          style={{ padding: '0.4rem 0.6rem', borderRadius: '6px', border: '1px solid var(--border-color)', background: 'var(--bg-card)', fontSize: '0.8rem' }}
+                        >
+                          <option value="All">All Statuses</option>
+                          <option value="Available">Available Only</option>
+                        </select>
+                      </div>
+
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
+                        <span>Showing <strong>{filteredRosterWorkers.length}</strong> registered workers • Selected: <strong style={{ color: 'var(--color-primary)' }}>{selectedWorkerIds.length}</strong></span>
+                        <div style={{ display: 'flex', gap: '0.4rem' }}>
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-small"
+                            onClick={() => {
+                              const availIds = filteredRosterWorkers
+                                .filter(w => checkWorkerAvailability(w, currentEvent.id, rosterShiftDate, rosterShiftName).available)
+                                .map(w => w.id);
+                              setSelectedWorkerIds(prev => Array.from(new Set([...prev, ...availIds])));
+                            }}
+                            style={{ fontSize: '0.72rem', padding: '0.2rem 0.5rem' }}
+                          >
+                            Select All Available
+                          </button>
+                          {selectedWorkerIds.length > 0 && (
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-small"
+                              onClick={() => setSelectedWorkerIds([])}
+                              style={{ fontSize: '0.72rem', padding: '0.2rem 0.5rem' }}
+                            >
+                              Clear ({selectedWorkerIds.length})
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      <div style={{ maxHeight: '300px', overflowY: 'auto', border: '1px solid var(--border-color)', borderRadius: '8px', background: 'rgba(255,255,255,0.65)', padding: '0.4rem', display: 'flex', flexDirection: 'column', gap: '0.35rem' }}>
+                        {filteredRosterWorkers.map(w => {
+                          const avail = checkWorkerAvailability(w, currentEvent.id, rosterShiftDate, rosterShiftName);
+                          const isChecked = selectedWorkerIds.includes(w.id);
+                          const wCat = w.category || w.labourCategory || w.role || 'Staff';
+                          const effectiveRate = getRateForRoleOrWorker(w, rosterRoleOverride);
+
+                          return (
+                            <div
+                              key={w.id}
+                              onClick={() => avail.available && toggleRosterWorkerSelection(w)}
+                              style={{
+                                display: 'flex',
+                                justifyContent: 'space-between',
+                                alignItems: 'center',
+                                gap: '0.6rem',
+                                padding: '0.5rem 0.65rem',
+                                borderRadius: '6px',
+                                border: isChecked ? '1.5px solid var(--color-primary)' : '1px solid rgba(0,0,0,0.08)',
+                                background: !avail.available
+                                  ? 'rgba(0,0,0,0.03)'
+                                  : isChecked
+                                  ? 'rgba(156, 21, 25, 0.06)'
+                                  : '#fff',
+                                cursor: avail.available ? 'pointer' : 'not-allowed',
+                                opacity: avail.available ? 1 : 0.65
+                              }}
+                            >
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem', minWidth: 0 }}>
+                                <input
+                                  type="checkbox"
+                                  checked={isChecked}
+                                  disabled={!avail.available}
+                                  onChange={() => {}}
+                                  style={{ width: '16px', height: '16px', accentColor: 'var(--color-primary)', cursor: avail.available ? 'pointer' : 'not-allowed' }}
+                                />
+                                <div style={{ minWidth: 0 }}>
+                                  <div style={{ fontWeight: 700, fontSize: '0.85rem', color: 'var(--text-primary)', display: 'flex', alignItems: 'center', gap: '0.35rem', flexWrap: 'wrap' }}>
+                                    <span>{w.name}</span>
+                                    <span style={{ fontSize: '0.7rem', color: 'var(--text-secondary)', fontWeight: 500 }}>({w.id})</span>
+                                  </div>
+                                  <div style={{ fontSize: '0.73rem', color: 'var(--text-secondary)', display: 'flex', gap: '0.45rem', flexWrap: 'wrap', marginTop: '0.1rem' }}>
+                                    <span style={{ color: '#6b21a8', fontWeight: 600 }}>{wCat}</span>
+                                    <span>• {w.phone || w.phoneNumber}</span>
+                                  </div>
+                                </div>
+                              </div>
+
+                              <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '0.2rem', flexShrink: 0 }}>
+                                <span style={{ fontWeight: 700, fontSize: '0.8rem', color: 'var(--color-primary)' }}>
+                                  {formatCurrency(effectiveRate)}/shift
+                                </span>
+                                {avail.available ? (
+                                  <span className={`badge ${avail.note === 'Available' ? 'badge-success' : 'badge-info'}`} style={{ fontSize: '0.66rem', padding: '0.1rem 0.4rem' }}>
+                                    {avail.note}
+                                  </span>
+                                ) : (
+                                  <span className="badge badge-danger" style={{ fontSize: '0.66rem', padding: '0.1rem 0.4rem' }}>
+                                    {avail.reason}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                        {filteredRosterWorkers.length === 0 && (
+                          <div style={{ textAlign: 'center', padding: '1.5rem', fontSize: '0.84rem', color: 'var(--text-secondary)' }}>
+                            No registered workers match your search criteria.
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Right Column: Shift Parameters, Selected Preview & Auto Wage Calculator */}
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
+                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.75rem' }}>
+                        <div>
+                          <label style={{ display: 'block', fontSize: '0.8rem', fontWeight: 600, marginBottom: '0.25rem' }}>Shift Date</label>
+                          <input
+                            type="date"
+                            required
+                            value={rosterShiftDate}
+                            onChange={e => setRosterShiftDate(e.target.value)}
+                            style={{ width: '100%', padding: '0.45rem', borderRadius: '6px', border: '1px solid var(--border-color)', background: 'var(--bg-card)', color: 'var(--text-primary)', fontSize: '0.84rem' }}
+                          />
+                        </div>
+
+                        <div>
+                          <label style={{ display: 'block', fontSize: '0.8rem', fontWeight: 600, marginBottom: '0.25rem' }}>Event Shift / Session</label>
+                          <select
+                            value={rosterShiftName}
+                            onChange={e => setRosterShiftName(e.target.value)}
+                            style={{ width: '100%', padding: '0.45rem', borderRadius: '6px', border: '1px solid var(--border-color)', background: 'var(--bg-card)', color: 'var(--text-primary)', fontSize: '0.84rem' }}
+                          >
+                            <option value="Full Day">Full Day</option>
+                            <option value="Morning Shift">Morning Shift</option>
+                            <option value="Lunch Shift">Lunch Shift</option>
+                            <option value="Dinner Shift">Dinner Shift</option>
+                            <option value="Double Shift">Double Shift</option>
+                            {(currentEvent.subFunctions || []).map(sf => (
+                              sf.name ? <option key={sf.id || sf.name} value={sf.name}>{sf.name}</option> : null
+                            ))}
+                          </select>
+                        </div>
+                      </div>
+
+                      <div>
+                        <label style={{ display: 'block', fontSize: '0.8rem', fontWeight: 600, marginBottom: '0.25rem' }}>
+                          Staffing Role / Labour Category
+                        </label>
+                        <select
+                          value={rosterRoleOverride}
+                          onChange={e => {
+                            const val = e.target.value;
+                            setRosterRoleOverride(val);
+                            if (val !== '__WORKER_DEFAULT__') {
+                              const matchedRate = laborRates.find(lr => String(lr.type || '').toLowerCase() === val.toLowerCase());
+                              if (matchedRate) {
+                                setRosterCustomRate(String(matchedRate.rate));
+                              }
+                            } else {
+                              setRosterCustomRate('');
+                            }
+                          }}
+                          style={{ width: '100%', padding: '0.45rem', borderRadius: '6px', border: '1px solid var(--border-color)', background: 'var(--bg-card)', color: 'var(--text-primary)', fontSize: '0.84rem' }}
+                        >
+                          <option value="__WORKER_DEFAULT__">Use Worker's Registered Category & Rate</option>
+                          {availableLabourCategories.map(cat => {
+                            const matched = laborRates.find(r => String(r.type || '').toLowerCase() === cat.toLowerCase());
+                            return (
+                              <option key={cat} value={cat}>
+                                {cat}{matched ? ` (${formatCurrency(matched.rate)}/shift)` : ''}
+                              </option>
+                            );
+                          })}
+                        </select>
+                      </div>
+
+                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.75rem' }}>
+                        <div>
+                          <label style={{ display: 'block', fontSize: '0.8rem', fontWeight: 600, marginBottom: '0.25rem' }}>Number of Shifts</label>
+                          <input
+                            type="number"
+                            min="0.5"
+                            step="0.5"
+                            required
+                            value={rosterShiftCount}
+                            onChange={e => setRosterShiftCount(e.target.value)}
+                            style={{ width: '100%', padding: '0.45rem', borderRadius: '6px', border: '1px solid var(--border-color)', background: 'var(--bg-card)', color: 'var(--text-primary)', fontSize: '0.84rem' }}
+                          />
+                        </div>
+
+                        <div>
+                          <label style={{ display: 'block', fontSize: '0.8rem', fontWeight: 600, marginBottom: '0.25rem' }}>
+                            Rate Override (₹/shift) <span style={{ fontWeight: 400, color: 'var(--text-secondary)' }}>(Optional)</span>
+                          </label>
+                          <input
+                            type="number"
+                            min="0"
+                            placeholder="Worker default rate"
+                            value={rosterCustomRate}
+                            onChange={e => setRosterCustomRate(e.target.value)}
+                            style={{ width: '100%', padding: '0.45rem', borderRadius: '6px', border: '1px solid var(--border-color)', background: 'var(--bg-card)', color: 'var(--text-primary)', fontSize: '0.84rem' }}
+                          />
+                        </div>
+                      </div>
+
+                      {/* Selected Workers Tags */}
+                      {selectedRosterWorkers.length > 0 && (
+                        <div style={{ padding: '0.65rem', background: 'rgba(255,255,255,0.8)', border: '1px solid var(--border-color)', borderRadius: '8px', maxHeight: '115px', overflowY: 'auto' }}>
+                          <div style={{ fontSize: '0.75rem', fontWeight: 700, color: 'var(--text-secondary)', marginBottom: '0.35rem' }}>
+                            Selected Workers ({selectedRosterWorkers.length}):
+                          </div>
+                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.35rem' }}>
+                            {selectedRosterWorkers.map(item => (
+                              <span
+                                key={item.worker.id}
+                                style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '0.35rem',
+                                  background: 'rgba(156, 21, 25, 0.08)',
+                                  border: '1px solid rgba(156, 21, 25, 0.25)',
+                                  padding: '0.2rem 0.5rem',
+                                  borderRadius: '14px',
+                                  fontSize: '0.74rem',
+                                  fontWeight: 600
+                                }}
+                              >
+                                <span>{item.worker.name} ({item.staffingRole} • {formatCurrency(item.appliedRate)})</span>
+                                <button
+                                  type="button"
+                                  onClick={() => setSelectedWorkerIds(prev => prev.filter(id => id !== item.worker.id))}
+                                  style={{ background: 'none', border: 'none', cursor: 'pointer', padding: 0, color: 'var(--color-danger)', display: 'flex' }}
+                                >
+                                  <LucideX size={12} />
+                                </button>
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Live Wage Formula Summary Box */}
+                      <div style={{ padding: '0.75rem 1rem', background: 'rgba(253, 248, 237, 0.95)', borderRadius: '8px', border: '1px solid rgba(210, 180, 130, 0.55)' }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                          <span style={{ fontSize: '0.82rem', fontWeight: 600, color: 'var(--text-secondary)' }}>
+                            Total Calculated Wage ({selectedRosterWorkers.length} × {parseFloat(rosterShiftCount) || 1} Shift):
+                          </span>
+                          <span style={{ fontSize: '1.15rem', fontWeight: 800, color: 'var(--color-primary)' }}>
+                            {formatCurrency(totalSelectedRosterWage)}
+                          </span>
+                        </div>
+                        <div style={{ fontSize: '0.71rem', color: 'var(--text-secondary)', marginTop: '0.2rem' }}>
+                          Formula: Workers × Number of Shifts × Rate Per Shift
+                        </div>
+                      </div>
+
+                      <button
+                        type="submit"
+                        className="btn btn-primary"
+                        disabled={selectedRosterWorkers.length === 0}
+                        style={{ width: '100%', justifyContent: 'center' }}
+                      >
+                        <Plus size={16} />
+                        <span>
+                          {selectedRosterWorkers.length > 0
+                            ? `Allocate ${selectedRosterWorkers.length} Selected Worker${selectedRosterWorkers.length > 1 ? 's' : ''} to Shift`
+                            : 'Select Workers from Directory to Allocate'}
+                        </span>
+                      </button>
+                    </div>
+                  </form>
+                </div>
+              )}
+
+              {/* Bottom Allocation Table */}
               <div className="glass-card">
-                <h3 style={{ fontSize: '1.1rem', marginBottom: '1rem' }}>Allocated Shift Segments for {currentEvent.id}</h3>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem', flexWrap: 'wrap', gap: '0.75rem' }}>
+                  <h3 style={{ fontSize: '1.1rem', margin: 0 }}>
+                    Allocated Workers & Shift Segments for {currentEvent.id} ({(currentEvent.laborAllocations || []).length})
+                  </h3>
+                  {hasWriteAccess && (currentEvent.laborAllocations || []).some(a => a.workerId && a.status !== 'Cancelled') && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-small"
+                      onClick={handleMarkAllAllocatedAttendance}
+                      style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', fontSize: '0.78rem' }}
+                    >
+                      <CheckCircle2 size={14} /> Log Present Attendance for Event Team
+                    </button>
+                  )}
+                </div>
+
                 <div className="table-container">
                   <table className="custom-table">
                     <thead>
                       <tr>
-                        <th>Agency / Direct</th>
+                        <th>Worker / Labour Name</th>
+                        <th>Worker ID</th>
                         <th>Staffing Role</th>
                         <th>Headcount</th>
                         <th>Shifts</th>
+                        <th>Rate / Shift</th>
                         <th>Total Wage</th>
+                        <th>Attendance Status</th>
                         <th>Audit Status</th>
-                        {hasWriteAccess && <th>Actions</th>}
+                        {hasWriteAccess && <th style={{ textAlign: 'right' }}>Actions</th>}
                       </tr>
                     </thead>
                     <tbody>
                       {(currentEvent.laborAllocations || []).map((alloc, idx) => {
                         const agencyObj = agencies.find(a => a.id === alloc.agencyId);
+                        const isDirectWorker = Boolean(alloc.workerId);
+                        const countVal = Number(alloc.count) || 1;
+                        const shiftsVal = Number(alloc.shifts) || 1;
+                        const derivedRate = alloc.ratePerShift !== undefined && alloc.ratePerShift !== null && alloc.ratePerShift !== 0
+                          ? Number(alloc.ratePerShift)
+                          : Math.round(((Number(alloc.totalPayout) || 0) / Math.max(1, countVal * shiftsVal)) * 100) / 100;
+                        const attStatus = getAllocationAttendanceStatus(alloc, currentEvent.id);
+
                         return (
-                          <tr key={idx}>
-                            <td style={{ fontWeight: 600 }}>{agencyObj ? agencyObj.name : 'Direct / In-House'}</td>
-                            <td>{alloc.laborType}</td>
-                            <td>{alloc.count} workers</td>
-                            <td>{alloc.shifts} shift(s)</td>
-                            <td style={{ fontWeight: 600 }}>{formatCurrency(alloc.totalPayout)}</td>
+                          <tr key={alloc.id || idx}>
+                            <td>
+                              {isDirectWorker ? (
+                                <div>
+                                  <div style={{ fontWeight: 700, color: 'var(--text-primary)' }}>{alloc.workerName}</div>
+                                  <div style={{ fontSize: '0.72rem', color: '#6b21a8', fontWeight: 600 }}>
+                                    {alloc.labourCategory || alloc.laborType}
+                                  </div>
+                                </div>
+                              ) : (
+                                <div>
+                                  <div style={{ fontWeight: 600 }}>{agencyObj ? agencyObj.name : 'Direct / Agency Pool'}</div>
+                                  <span className="badge badge-info" style={{ fontSize: '0.68rem' }}>Legacy Agency</span>
+                                </div>
+                              )}
+                            </td>
+                            <td style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', fontWeight: 600 }}>
+                              {alloc.workerId || 'Agency Pool'}
+                            </td>
+                            <td>
+                              <div style={{ fontWeight: 600 }}>{alloc.laborType}</div>
+                              <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)' }}>
+                                {alloc.shiftDate || currentEvent.date} • {alloc.shiftName || 'Full Day'}
+                              </div>
+                            </td>
+                            <td>{countVal} {countVal === 1 ? 'worker' : 'workers'}</td>
+                            <td>{shiftsVal} shift(s)</td>
+                            <td>
+                              <div style={{ fontWeight: 600 }}>{formatCurrency(derivedRate)}</div>
+                              {alloc.defaultRatePerShift && Number(alloc.defaultRatePerShift) !== derivedRate && (
+                                <div style={{ fontSize: '0.68rem', color: '#b45309' }}>
+                                  Edited (Std: {formatCurrency(alloc.defaultRatePerShift)})
+                                </div>
+                              )}
+                            </td>
+                            <td>
+                              <div style={{ fontWeight: 700, color: 'var(--color-primary)' }}>{formatCurrency(alloc.totalPayout)}</div>
+                              {Number(alloc.adjustmentAmount) !== 0 && !isNaN(Number(alloc.adjustmentAmount)) && (
+                                <div style={{ fontSize: '0.68rem', color: Number(alloc.adjustmentAmount) > 0 ? '#047857' : '#b91c1c' }}>
+                                  Adj: {Number(alloc.adjustmentAmount) > 0 ? '+' : ''}{formatCurrency(alloc.adjustmentAmount)}
+                                </div>
+                              )}
+                            </td>
+                            <td>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', flexWrap: 'wrap' }}>
+                                <span className={`badge ${
+                                  attStatus === 'Present' || attStatus === 'Verified (Agency)' ? 'badge-success' :
+                                  attStatus === 'Overtime' ? 'badge-purple' :
+                                  attStatus === 'Half-Day' ? 'badge-warning' :
+                                  attStatus === 'Absent' ? 'badge-danger' : 'badge-info'
+                                }`} style={{ fontSize: '0.72rem' }}>
+                                  {attStatus}
+                                </span>
+                                {isDirectWorker && attStatus === 'Pending' && hasWriteAccess && (
+                                  <button
+                                    type="button"
+                                    className="btn btn-secondary btn-small"
+                                    onClick={() => {
+                                      setEditingAttendance(null);
+                                      setAttendanceForm({
+                                        workerId: alloc.workerId,
+                                        date: alloc.shiftDate || currentEvent.date || new Date().toISOString().split('T')[0],
+                                        eventId: currentEvent.id,
+                                        shiftType: alloc.shiftName || 'Full Day',
+                                        shifts: shiftsVal,
+                                        dailyRate: derivedRate,
+                                        status: 'Present',
+                                        notes: `Event Roster: ${alloc.laborType}`
+                                      });
+                                      setIsAttendanceModalOpen(true);
+                                    }}
+                                    style={{ fontSize: '0.68rem', padding: '0.15rem 0.4rem' }}
+                                    title="Log Attendance for Allocated Worker"
+                                  >
+                                    Log
+                                  </button>
+                                )}
+                              </div>
+                            </td>
                             <td>
                               <span className={`badge ${
                                 alloc.status === 'Paid' ? 'badge-success' :
@@ -1308,15 +2141,45 @@ const AgencyLabor = () => {
                               }`}>{alloc.status}</span>
                             </td>
                             {hasWriteAccess && (
-                              <td>
-                                <div style={{ display: 'flex', gap: '0.25rem' }}>
+                              <td style={{ textAlign: 'right' }}>
+                                <div style={{ display: 'flex', gap: '0.25rem', justifyContent: 'flex-end', flexWrap: 'wrap' }}>
+                                  <button
+                                    type="button"
+                                    className="btn btn-secondary btn-small"
+                                    onClick={() => setViewingAllocation({ ...alloc, eventId: currentEvent.id, derivedRate, attStatus })}
+                                    title="View Details & Audit History"
+                                  >
+                                    <Eye size={12} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn btn-secondary btn-small"
+                                    onClick={() => setEditingAllocation({
+                                      index,
+                                      data: {
+                                        ...alloc,
+                                        laborType: alloc.laborType || '',
+                                        shiftDate: alloc.shiftDate || currentEvent.date || '',
+                                        shiftName: alloc.shiftName || 'Full Day',
+                                        count: countVal,
+                                        shifts: shiftsVal,
+                                        ratePerShift: derivedRate,
+                                        adjustmentAmount: alloc.adjustmentAmount || 0,
+                                        adjustmentNotes: alloc.adjustmentNotes || '',
+                                        editReason: ''
+                                      }
+                                    })}
+                                    title="Edit Rate, Shifts or Adjustments"
+                                  >
+                                    <Edit2 size={12} />
+                                  </button>
                                   {alloc.status === 'Pending' && (
                                     <button className="btn btn-secondary btn-small" onClick={() => handleUpdateStatus(idx, 'Verified')}>Verify</button>
                                   )}
                                   {alloc.status === 'Verified' && (
                                     <button className="btn btn-primary btn-small" onClick={() => handleUpdateStatus(idx, 'Paid')}>Pay</button>
                                   )}
-                                  <button className="btn btn-secondary btn-small" onClick={() => handleRemoveLabor(idx)} style={{ color: 'var(--color-danger)' }}>
+                                  <button className="btn btn-secondary btn-small" onClick={() => handleRemoveLabor(idx)} style={{ color: 'var(--color-danger)' }} title="Remove Allocation">
                                     <Trash2 size={12} />
                                   </button>
                                 </div>
@@ -1327,8 +2190,8 @@ const AgencyLabor = () => {
                       })}
                       {(currentEvent.laborAllocations || []).length === 0 && (
                         <tr>
-                          <td colSpan={hasWriteAccess ? 7 : 6} style={{ textAlign: 'center', padding: '2rem', color: 'var(--text-secondary)' }}>
-                            No staff allocated for this event yet. Use the form to assign workers.
+                          <td colSpan={hasWriteAccess ? 10 : 9} style={{ textAlign: 'center', padding: '2rem', color: 'var(--text-secondary)' }}>
+                            No workers allocated for this event yet. Select workers from Worker Directory above to assign shifts.
                           </td>
                         </tr>
                       )}
@@ -1336,75 +2199,6 @@ const AgencyLabor = () => {
                   </table>
                 </div>
               </div>
-
-              {/* Roster Assignment Form */}
-              {hasWriteAccess && (
-                <div className="glass-card">
-                  <h3 style={{ fontSize: '1.1rem', marginBottom: '1.25rem', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                    <UserCheck size={18} className="accent-text" />
-                    <span>Assign Shift Labor</span>
-                  </h3>
-
-                  <form onSubmit={handleAddLaborToEvent} style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
-                    <div>
-                      <label style={{ display: 'block', fontSize: '0.85rem', fontWeight: 600, marginBottom: '0.35rem' }}>Agency Partner / Supplier</label>
-                      <select
-                        value={selectedAgencyId}
-                        onChange={e => setSelectedAgencyId(e.target.value)}
-                        style={{ width: '100%', padding: '0.5rem', borderRadius: '6px', border: '1px solid var(--border-color)', background: 'var(--bg-card)', color: 'var(--text-primary)' }}
-                      >
-                        {agencies.map(a => (
-                          <option key={a.id} value={a.id}>{a.name}</option>
-                        ))}
-                      </select>
-                    </div>
-
-                    <div>
-                      <label style={{ display: 'block', fontSize: '0.85rem', fontWeight: 600, marginBottom: '0.35rem' }}>Staffing Role / Category</label>
-                      <select
-                        value={selectedLaborType}
-                        onChange={e => setSelectedLaborType(e.target.value)}
-                        style={{ width: '100%', padding: '0.5rem', borderRadius: '6px', border: '1px solid var(--border-color)', background: 'var(--bg-card)', color: 'var(--text-primary)' }}
-                      >
-                        {laborRates.map(l => (
-                          <option key={l.id} value={l.type}>{l.type} ({formatCurrency(l.rate)}/shift)</option>
-                        ))}
-                      </select>
-                    </div>
-
-                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem' }}>
-                      <div>
-                        <label style={{ display: 'block', fontSize: '0.85rem', fontWeight: 600, marginBottom: '0.35rem' }}>Headcount (Workers)</label>
-                        <input
-                          type="number"
-                          min="1"
-                          required
-                          value={workerCount}
-                          onChange={e => setWorkerCount(e.target.value)}
-                          style={{ width: '100%', padding: '0.5rem', borderRadius: '6px', border: '1px solid var(--border-color)', background: 'var(--bg-card)', color: 'var(--text-primary)' }}
-                        />
-                      </div>
-
-                      <div>
-                        <label style={{ display: 'block', fontSize: '0.85rem', fontWeight: 600, marginBottom: '0.35rem' }}>Number of Shifts</label>
-                        <input
-                          type="number"
-                          min="1"
-                          required
-                          value={shiftCount}
-                          onChange={e => setShiftCount(e.target.value)}
-                          style={{ width: '100%', padding: '0.5rem', borderRadius: '6px', border: '1px solid var(--border-color)', background: 'var(--bg-card)', color: 'var(--text-primary)' }}
-                        />
-                      </div>
-                    </div>
-
-                    <button type="submit" className="btn btn-primary" style={{ width: '100%', justifyContent: 'center', marginTop: '0.5rem' }}>
-                      <Plus size={16} />
-                      <span>Add Roster Segment</span>
-                    </button>
-                  </form>
-                </div>
-              )}
             </div>
           ) : (
             <div className="glass-card" style={{ textAlign: 'center', padding: '3rem', color: 'var(--text-secondary)' }}>
@@ -1414,59 +2208,161 @@ const AgencyLabor = () => {
         </div>
       )}
 
-      {/* SUB TAB 3: PAYOUTS & ATTENDANCE */}
+      {/* SUB TAB 4: PAYOUTS & ATTENDANCE CLEARANCE */}
       {activeSubTab === 'payouts' && (
-        <div className="glass-card">
-          <h2 style={{ fontSize: '1.25rem', marginBottom: '1.25rem' }}>Event Shift Attendance & Payout Summary</h2>
-          <div className="table-container">
-            <table className="custom-table">
-              <thead>
-                <tr>
-                  <th>Event Ref</th>
-                  <th>Client & Date</th>
-                  <th>Total Staff Count</th>
-                  <th>Pending Wages</th>
-                  <th>Verified Wages</th>
-                  <th>Paid Wages</th>
-                  <th>Total Labor Cost</th>
-                </tr>
-              </thead>
-              <tbody>
-                {events.map(ev => {
-                  const allocs = ev.laborAllocations || [];
-                  const headCount = allocs.reduce((s, a) => s + (a.count || 0), 0);
-                  const pending = allocs.filter(a => a.status === 'Pending').reduce((s, a) => s + (a.totalPayout || 0), 0);
-                  const verified = allocs.filter(a => a.status === 'Verified').reduce((s, a) => s + (a.totalPayout || 0), 0);
-                  const paid = allocs.filter(a => a.status === 'Paid').reduce((s, a) => s + (a.totalPayout || 0), 0);
-                  const total = allocs.reduce((s, a) => s + (a.totalPayout || 0), 0);
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
+          {/* Event-Level Payout Summary (Preserves Historical Agency Records) */}
+          <div className="glass-card">
+            <h2 style={{ fontSize: '1.25rem', marginBottom: '1.25rem' }}>Event Shift Attendance & Payout Summary</h2>
+            <div className="table-container">
+              <table className="custom-table">
+                <thead>
+                  <tr>
+                    <th>Event Ref</th>
+                    <th>Client & Date</th>
+                    <th>Total Staff Count</th>
+                    <th>Pending Wages</th>
+                    <th>Verified Wages</th>
+                    <th>Paid Wages</th>
+                    <th>Total Labor Cost</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {events.map(ev => {
+                    const allocs = ev.laborAllocations || [];
+                    const headCount = allocs.reduce((s, a) => s + (a.count || 0), 0);
+                    const pending = allocs.filter(a => a.status === 'Pending').reduce((s, a) => s + (a.totalPayout || 0), 0);
+                    const verified = allocs.filter(a => a.status === 'Verified').reduce((s, a) => s + (a.totalPayout || 0), 0);
+                    const paid = allocs.filter(a => a.status === 'Paid').reduce((s, a) => s + (a.totalPayout || 0), 0);
+                    const total = allocs.reduce((s, a) => s + (a.totalPayout || 0), 0);
 
-                  return (
-                    <tr key={ev.id}>
-                      <td style={{ fontWeight: 700, color: 'var(--color-primary)' }}>{ev.id}</td>
-                      <td>
-                        <div style={{ fontWeight: 600 }}>{ev.customer.name}</div>
-                        <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>{ev.date}</div>
+                    return (
+                      <tr key={ev.id}>
+                        <td style={{ fontWeight: 700, color: 'var(--color-primary)' }}>{ev.id}</td>
+                        <td>
+                          <div style={{ fontWeight: 600 }}>{ev.customer?.name}</div>
+                          <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>{ev.date}</div>
+                        </td>
+                        <td>{headCount} workers</td>
+                        <td style={{ color: 'var(--color-warning)', fontWeight: 600 }}>{formatCurrency(pending)}</td>
+                        <td style={{ color: 'var(--color-info)', fontWeight: 600 }}>{formatCurrency(verified)}</td>
+                        <td style={{ color: 'var(--color-success)', fontWeight: 600 }}>{formatCurrency(paid)}</td>
+                        <td style={{ fontWeight: 800 }}>{formatCurrency(total)}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* Worker-Wise Allocated Payouts Clearance */}
+          <div className="glass-card">
+            <h2 style={{ fontSize: '1.2rem', marginBottom: '0.35rem' }}>Worker-Wise Allocated Payout Clearance</h2>
+            <p style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginBottom: '1rem' }}>
+              Computes worker payout from applicable shift rate, logged attendance shifts, approved adjustments, and worker advance deductions.
+            </p>
+            <div className="table-container">
+              <table className="custom-table">
+                <thead>
+                  <tr>
+                    <th>Worker / ID</th>
+                    <th>Event & Shift</th>
+                    <th>Alloc / Att. Shifts</th>
+                    <th>Rate / Shift</th>
+                    <th>Calculated Wage</th>
+                    <th>Adjustments</th>
+                    <th>Advance Balance</th>
+                    <th>Audit Status</th>
+                    {hasWriteAccess && <th style={{ textAlign: 'right' }}>Clearance</th>}
+                  </tr>
+                </thead>
+                <tbody>
+                  {events.flatMap(ev =>
+                    (ev.laborAllocations || [])
+                      .map((alloc, allocIdx) => ({ ev, alloc, allocIdx }))
+                      .filter(row => Boolean(row.alloc.workerId))
+                  ).map(({ ev, alloc, allocIdx }) => {
+                    const workerObj = labourWorkers.find(w => w.id === alloc.workerId);
+                    const matchingLogs = (labourAttendance || []).filter(log =>
+                      String(log.workerId) === String(alloc.workerId) &&
+                      String(log.eventId) === String(ev.id) &&
+                      (!alloc.shiftDate || !log.date || log.date === alloc.shiftDate)
+                    );
+                    const loggedShifts = matchingLogs.reduce((s, l) => s + (Number(l.shifts) || 0), 0);
+                    const effectiveShifts = loggedShifts > 0 ? loggedShifts : (Number(alloc.shifts) || 1);
+                    const rate = Number(alloc.ratePerShift) || workerObj?.dailyRate || 900;
+                    const adj = Number(alloc.adjustmentAmount) || 0;
+                    const attendanceAwareWage = Math.round(((effectiveShifts * rate) + adj) * 100) / 100;
+                    const advBal = Number(workerObj?.advancePayment || 0);
+
+                    return (
+                      <tr key={`${ev.id}_${alloc.id || allocIdx}`}>
+                        <td>
+                          <div style={{ fontWeight: 700 }}>{alloc.workerName}</div>
+                          <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)' }}>
+                            {alloc.workerId} • {alloc.laborType}
+                          </div>
+                        </td>
+                        <td>
+                          <div style={{ fontWeight: 600, color: 'var(--color-primary)' }}>{ev.id}</div>
+                          <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)' }}>
+                            {alloc.shiftDate || ev.date} • {alloc.shiftName || 'Full Day'}
+                          </div>
+                        </td>
+                        <td>
+                          <div>Alloc: <strong>{alloc.shifts}</strong></div>
+                          <div style={{ fontSize: '0.72rem', color: loggedShifts > 0 ? '#047857' : 'var(--text-secondary)' }}>
+                            Attended: <strong>{loggedShifts > 0 ? loggedShifts : 'Pending'}</strong>
+                          </div>
+                        </td>
+                        <td style={{ fontWeight: 600 }}>{formatCurrency(rate)}</td>
+                        <td style={{ fontWeight: 700, color: 'var(--color-primary)' }}>{formatCurrency(attendanceAwareWage)}</td>
+                        <td>{adj !== 0 ? `${adj > 0 ? '+' : ''}${formatCurrency(adj)}` : '—'}</td>
+                        <td style={{ color: advBal > 0 ? 'var(--color-danger)' : 'var(--text-secondary)', fontWeight: 600 }}>
+                          {formatCurrency(advBal)}
+                        </td>
+                        <td>
+                          <span className={`badge ${
+                            alloc.status === 'Paid' ? 'badge-success' :
+                            alloc.status === 'Verified' ? 'badge-info' : 'badge-warning'
+                          }`}>{alloc.status}</span>
+                        </td>
+                        {hasWriteAccess && (
+                          <td style={{ textAlign: 'right' }}>
+                            <div style={{ display: 'flex', gap: '0.3rem', justifyContent: 'flex-end' }}>
+                              {alloc.status === 'Pending' && (
+                                <button className="btn btn-secondary btn-small" onClick={() => handleUpdateStatus(allocIdx, 'Verified', ev)}>Verify</button>
+                              )}
+                              {alloc.status === 'Verified' && (
+                                <button className="btn btn-primary btn-small" onClick={() => handleUpdateStatus(allocIdx, 'Paid', ev)}>Pay</button>
+                              )}
+                            </div>
+                          </td>
+                        )}
+                      </tr>
+                    );
+                  })}
+                  {events.every(ev => !(ev.laborAllocations || []).some(a => a.workerId)) && (
+                    <tr>
+                      <td colSpan={hasWriteAccess ? 9 : 8} style={{ textAlign: 'center', padding: '1.5rem', color: 'var(--text-secondary)' }}>
+                        No direct worker shift allocations recorded yet. Assign workers under Event Shift Allocations.
                       </td>
-                      <td>{headCount} workers</td>
-                      <td style={{ color: 'var(--color-warning)', fontWeight: 600 }}>{formatCurrency(pending)}</td>
-                      <td style={{ color: 'var(--color-info)', fontWeight: 600 }}>{formatCurrency(verified)}</td>
-                      <td style={{ color: 'var(--color-success)', fontWeight: 600 }}>{formatCurrency(paid)}</td>
-                      <td style={{ fontWeight: 800 }}>{formatCurrency(total)}</td>
                     </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+                  )}
+                </tbody>
+              </table>
+            </div>
           </div>
         </div>
       )}
 
-      {/* SUB TAB 4: AGENCIES & RATE CARDS */}
+      {/* SUB TAB 5: AGENCIES & LABOUR RATE MASTER */}
       {activeSubTab === 'agencies' && (
         <div className="responsive-grid two-cols">
           {/* Agency List */}
           <div className="glass-card">
-            <h2 style={{ fontSize: '1.25rem', marginBottom: '1.25rem' }}>Contracting Agencies</h2>
+            <h2 style={{ fontSize: '1.25rem', marginBottom: '1.25rem' }}>Contracting Agencies (Historical & Supplementary)</h2>
             <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
               {agencies.map(a => (
                 <div key={a.id} style={{ padding: '1rem', borderRadius: '10px', background: 'rgba(255, 255, 255, 0.5)', border: '1px solid var(--border-color)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -1496,22 +2392,122 @@ const AgencyLabor = () => {
             </div>
           </div>
 
-          {/* Baseline Rate Cards */}
+          {/* Labour Categories & Master Rate Cards */}
           <div className="glass-card">
-            <h2 style={{ fontSize: '1.25rem', marginBottom: '1.25rem' }}>Master Rate Cards</h2>
-            <div className="table-container">
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem', flexWrap: 'wrap', gap: '0.5rem' }}>
+              <div>
+                <h2 style={{ fontSize: '1.25rem', margin: 0 }}>Labour Rate Master & Categories</h2>
+                <p style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', margin: '0.2rem 0 0 0' }}>
+                  Configure standard shift rates across all labour categories.
+                </p>
+              </div>
+            </div>
+
+            {hasWriteAccess && (
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  const cleanType = (newRateForm.type || '').trim();
+                  const rateVal = Number(newRateForm.rate);
+                  if (!cleanType || isNaN(rateVal) || rateVal < 0) return;
+
+                  if (editingRateId) {
+                    if (updateLaborRate) {
+                      await updateLaborRate({ id: editingRateId, type: cleanType, rate: rateVal });
+                    }
+                    setEditingRateId(null);
+                  } else {
+                    const existingRate = laborRates.find(r => String(r.type || '').toLowerCase() === cleanType.toLowerCase());
+                    if (existingRate && updateLaborRate) {
+                      await updateLaborRate({ ...existingRate, type: cleanType, rate: rateVal });
+                    } else if (addLaborRate) {
+                      await addLaborRate({ type: cleanType, rate: rateVal });
+                    }
+                  }
+                  setNewRateForm({ type: '', rate: '' });
+                }}
+                style={{ display: 'flex', gap: '0.5rem', marginBottom: '1rem', flexWrap: 'wrap', alignItems: 'flex-end', background: 'rgba(255,255,255,0.55)', padding: '0.75rem', borderRadius: '8px', border: '1px solid var(--border-color)' }}
+              >
+                <div style={{ flex: '1 1 180px' }}>
+                  <label style={{ display: 'block', fontSize: '0.75rem', fontWeight: 600, marginBottom: '0.2rem' }}>Labour Category / Role</label>
+                  <input
+                    type="text"
+                    required
+                    list="labour-category-rate-suggestions"
+                    placeholder="e.g. Sweet Master"
+                    value={newRateForm.type}
+                    onChange={e => setNewRateForm({ ...newRateForm, type: e.target.value })}
+                    style={{ width: '100%', padding: '0.4rem 0.55rem', borderRadius: '6px', border: '1px solid var(--border-color)', background: 'var(--bg-card)', fontSize: '0.84rem' }}
+                  />
+                  <datalist id="labour-category-rate-suggestions">
+                    {availableLabourCategories.map(c => <option key={c} value={c} />)}
+                  </datalist>
+                </div>
+                <div style={{ width: '125px' }}>
+                  <label style={{ display: 'block', fontSize: '0.75rem', fontWeight: 600, marginBottom: '0.2rem' }}>Rate / Shift (₹)</label>
+                  <input
+                    type="number"
+                    min="0"
+                    required
+                    placeholder="1400"
+                    value={newRateForm.rate}
+                    onChange={e => setNewRateForm({ ...newRateForm, rate: e.target.value })}
+                    style={{ width: '100%', padding: '0.4rem 0.55rem', borderRadius: '6px', border: '1px solid var(--border-color)', background: 'var(--bg-card)', fontSize: '0.84rem' }}
+                  />
+                </div>
+                <button type="submit" className="btn btn-primary btn-small" style={{ padding: '0.45rem 0.85rem' }}>
+                  {editingRateId ? 'Update Rate' : 'Save Rate'}
+                </button>
+                {editingRateId && (
+                  <button type="button" className="btn btn-secondary btn-small" onClick={() => { setEditingRateId(null); setNewRateForm({ type: '', rate: '' }); }}>
+                    Cancel
+                  </button>
+                )}
+              </form>
+            )}
+
+            <div className="table-container" style={{ maxHeight: '360px', overflowY: 'auto' }}>
               <table className="custom-table">
                 <thead>
                   <tr>
-                    <th>Staffing Role</th>
+                    <th>Labour Category / Role</th>
                     <th>Standard Shift Rate</th>
+                    {hasWriteAccess && <th style={{ textAlign: 'right' }}>Actions</th>}
                   </tr>
                 </thead>
                 <tbody>
                   {laborRates.map((lr, i) => (
-                    <tr key={i}>
+                    <tr key={lr.id || lr._id || i}>
                       <td style={{ fontWeight: 600 }}>{lr.type}</td>
                       <td style={{ fontWeight: 700, color: 'var(--color-primary)' }}>{formatCurrency(lr.rate)} / shift</td>
+                      {hasWriteAccess && (
+                        <td style={{ textAlign: 'right' }}>
+                          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.3rem' }}>
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-small"
+                              onClick={() => {
+                                setEditingRateId(lr.id || lr._id);
+                                setNewRateForm({ type: lr.type, rate: String(lr.rate) });
+                              }}
+                              title="Edit Shift Rate"
+                            >
+                              <Edit2 size={12} />
+                            </button>
+                            {deleteLaborRate && (
+                              <button
+                                type="button"
+                                className="btn btn-secondary btn-small"
+                                onClick={() => deleteLaborRate(lr.id || lr._id)}
+                                style={{ color: 'var(--color-danger)' }}
+                                title="Delete Rate Card"
+                              >
+                                <Trash2 size={12} />
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      )}
                     </tr>
                   ))}
                 </tbody>
@@ -1814,23 +2810,51 @@ const AgencyLabor = () => {
             <form onSubmit={handleAttendanceSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
               <div>
                 <label style={{ display: 'block', fontSize: '0.85rem', fontWeight: 600, marginBottom: '0.35rem' }}>Select Labour Worker</label>
-                <select
-                  value={attendanceForm.workerId}
-                  onChange={e => {
-                    const selected = labourWorkers.find(w => w.id === e.target.value);
-                    setAttendanceForm({
-                      ...attendanceForm,
-                      workerId: e.target.value,
-                      dailyRate: selected ? selected.dailyRate : attendanceForm.dailyRate
-                    });
-                  }}
-                  style={{ width: '100%', padding: '0.5rem', borderRadius: '6px', border: '1px solid var(--border-color)', background: 'var(--bg-card)', color: 'var(--text-primary)' }}
-                  required
-                >
-                  {labourWorkers.map(w => (
-                    <option key={w.id} value={w.id}>{w.name} ({w.role} - {formatCurrency(w.dailyRate)}/day)</option>
-                  ))}
-                </select>
+                {(() => {
+                  const matchedEv = events.find(ev => ev.id === attendanceForm.eventId);
+                  const allocatedIds = new Set((matchedEv?.laborAllocations || []).filter(a => a.workerId && a.status !== 'Cancelled').map(a => a.workerId));
+                  const allocatedWorkersList = labourWorkers.filter(w => allocatedIds.has(w.id));
+                  const otherWorkersList = labourWorkers.filter(w => !allocatedIds.has(w.id));
+
+                  return (
+                    <select
+                      value={attendanceForm.workerId}
+                      onChange={e => {
+                        const wid = e.target.value;
+                        const selected = labourWorkers.find(w => w.id === wid);
+                        const matchedAlloc = (matchedEv?.laborAllocations || []).find(a => a.workerId === wid && a.status !== 'Cancelled');
+                        setAttendanceForm({
+                          ...attendanceForm,
+                          workerId: wid,
+                          dailyRate: matchedAlloc?.ratePerShift || (selected ? selected.dailyRate : attendanceForm.dailyRate),
+                          shifts: matchedAlloc?.shifts || attendanceForm.shifts
+                        });
+                      }}
+                      style={{ width: '100%', padding: '0.5rem', borderRadius: '6px', border: '1px solid var(--border-color)', background: 'var(--bg-card)', color: 'var(--text-primary)' }}
+                      required
+                    >
+                      {allocatedWorkersList.length > 0 && (
+                        <optgroup label={`Allocated to ${matchedEv.id} (${allocatedWorkersList.length})`}>
+                          {allocatedWorkersList.map(w => {
+                            const alloc = (matchedEv?.laborAllocations || []).find(a => a.workerId === w.id);
+                            return (
+                              <option key={`alloc_${w.id}`} value={w.id}>
+                                ★ {w.name} ({alloc?.laborType || w.category || w.role} - {formatCurrency(alloc?.ratePerShift || w.dailyRate)}/shift)
+                              </option>
+                            );
+                          })}
+                        </optgroup>
+                      )}
+                      <optgroup label={allocatedWorkersList.length > 0 ? 'Other Registered Workers' : 'Registered Workers'}>
+                        {otherWorkersList.map(w => (
+                          <option key={w.id} value={w.id}>
+                            {w.name} ({w.category || w.role} - {formatCurrency(w.dailyRate)}/day)
+                          </option>
+                        ))}
+                      </optgroup>
+                    </select>
+                  );
+                })()}
               </div>
 
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem' }}>
@@ -2247,6 +3271,211 @@ const AgencyLabor = () => {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL 6: EDIT EVENT SHIFT ALLOCATION (WITH AUDIT HISTORY) */}
+      {editingAllocation && (
+        <div className="modal-overlay">
+          <div className="glass-card modal-card" style={{ maxWidth: '520px', width: '92%' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem', borderBottom: '1px solid var(--border-color)', paddingBottom: '0.65rem' }}>
+              <h2 style={{ fontSize: '1.15rem', margin: 0, fontWeight: 700 }}>
+                Edit Allocation & Rate ({editingAllocation.data.workerName || 'Agency Segment'})
+              </h2>
+              <button type="button" onClick={() => setEditingAllocation(null)} style={{ background: 'none', border: 'none', cursor: 'pointer' }}>
+                <LucideX size={20} />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveEditedAllocation} style={{ display: 'flex', flexDirection: 'column', gap: '0.9rem' }}>
+              <div>
+                <label style={{ display: 'block', fontSize: '0.82rem', fontWeight: 600, marginBottom: '0.25rem' }}>Staffing Role / Category</label>
+                <select
+                  value={editingAllocation.data.laborType}
+                  onChange={e => {
+                    const val = e.target.value;
+                    const matchedRate = laborRates.find(lr => String(lr.type || '').toLowerCase() === val.toLowerCase());
+                    setEditingAllocation(prev => ({
+                      ...prev,
+                      data: {
+                        ...prev.data,
+                        laborType: val,
+                        ratePerShift: matchedRate ? matchedRate.rate : prev.data.ratePerShift
+                      }
+                    }));
+                  }}
+                  style={{ width: '100%', padding: '0.45rem', borderRadius: '6px', border: '1px solid var(--border-color)', background: 'var(--bg-card)' }}
+                >
+                  {availableLabourCategories.map(c => <option key={c} value={c}>{c}</option>)}
+                  {!availableLabourCategories.includes(editingAllocation.data.laborType) && (
+                    <option value={editingAllocation.data.laborType}>{editingAllocation.data.laborType}</option>
+                  )}
+                </select>
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.75rem' }}>
+                <div>
+                  <label style={{ display: 'block', fontSize: '0.82rem', fontWeight: 600, marginBottom: '0.25rem' }}>Shift Date</label>
+                  <input
+                    type="date"
+                    value={editingAllocation.data.shiftDate}
+                    onChange={e => setEditingAllocation(prev => ({ ...prev, data: { ...prev.data, shiftDate: e.target.value } }))}
+                    style={{ width: '100%', padding: '0.45rem', borderRadius: '6px', border: '1px solid var(--border-color)', background: 'var(--bg-card)' }}
+                  />
+                </div>
+                <div>
+                  <label style={{ display: 'block', fontSize: '0.82rem', fontWeight: 600, marginBottom: '0.25rem' }}>Shift Slot</label>
+                  <select
+                    value={editingAllocation.data.shiftName}
+                    onChange={e => setEditingAllocation(prev => ({ ...prev, data: { ...prev.data, shiftName: e.target.value } }))}
+                    style={{ width: '100%', padding: '0.45rem', borderRadius: '6px', border: '1px solid var(--border-color)', background: 'var(--bg-card)' }}
+                  >
+                    <option value="Full Day">Full Day</option>
+                    <option value="Morning Shift">Morning Shift</option>
+                    <option value="Lunch Shift">Lunch Shift</option>
+                    <option value="Dinner Shift">Dinner Shift</option>
+                    <option value="Double Shift">Double Shift</option>
+                  </select>
+                </div>
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '0.65rem' }}>
+                <div>
+                  <label style={{ display: 'block', fontSize: '0.82rem', fontWeight: 600, marginBottom: '0.25rem' }}>Shifts</label>
+                  <input
+                    type="number"
+                    min="0.5"
+                    step="0.5"
+                    required
+                    value={editingAllocation.data.shifts}
+                    onChange={e => setEditingAllocation(prev => ({ ...prev, data: { ...prev.data, shifts: e.target.value } }))}
+                    style={{ width: '100%', padding: '0.45rem', borderRadius: '6px', border: '1px solid var(--border-color)', background: 'var(--bg-card)' }}
+                  />
+                </div>
+                <div>
+                  <label style={{ display: 'block', fontSize: '0.82rem', fontWeight: 600, marginBottom: '0.25rem' }}>Rate / Shift (₹)</label>
+                  <input
+                    type="number"
+                    min="0"
+                    required
+                    value={editingAllocation.data.ratePerShift}
+                    onChange={e => setEditingAllocation(prev => ({ ...prev, data: { ...prev.data, ratePerShift: e.target.value } }))}
+                    style={{ width: '100%', padding: '0.45rem', borderRadius: '6px', border: '1px solid var(--border-color)', background: 'var(--bg-card)' }}
+                  />
+                </div>
+                <div>
+                  <label style={{ display: 'block', fontSize: '0.82rem', fontWeight: 600, marginBottom: '0.25rem' }}>Adjustment (₹)</label>
+                  <input
+                    type="number"
+                    step="50"
+                    value={editingAllocation.data.adjustmentAmount}
+                    onChange={e => setEditingAllocation(prev => ({ ...prev, data: { ...prev.data, adjustmentAmount: e.target.value } }))}
+                    style={{ width: '100%', padding: '0.45rem', borderRadius: '6px', border: '1px solid var(--border-color)', background: 'var(--bg-card)' }}
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label style={{ display: 'block', fontSize: '0.82rem', fontWeight: 600, marginBottom: '0.25rem' }}>Audit Reason / Adjustment Notes</label>
+                <input
+                  type="text"
+                  placeholder="e.g. Approved overtime bonus or rate correction"
+                  value={editingAllocation.data.editReason}
+                  onChange={e => setEditingAllocation(prev => ({ ...prev, data: { ...prev.data, editReason: e.target.value, adjustmentNotes: e.target.value } }))}
+                  style={{ width: '100%', padding: '0.45rem', borderRadius: '6px', border: '1px solid var(--border-color)', background: 'var(--bg-card)' }}
+                />
+              </div>
+
+              <div style={{ padding: '0.7rem', background: 'rgba(253, 248, 237, 0.95)', borderRadius: '8px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', border: '1px solid rgba(210,180,130,0.55)' }}>
+                <span style={{ fontSize: '0.82rem', fontWeight: 600 }}>Updated Total Wage:</span>
+                <span style={{ fontSize: '1.1rem', fontWeight: 800, color: 'var(--color-primary)' }}>
+                  {formatCurrency(
+                    ((Number(editingAllocation.data.count) || 1) * (parseFloat(editingAllocation.data.shifts) || 1) * (parseFloat(editingAllocation.data.ratePerShift) || 0)) +
+                    (parseFloat(editingAllocation.data.adjustmentAmount) || 0)
+                  )}
+                </span>
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.65rem', marginTop: '0.35rem' }}>
+                <button type="button" className="btn btn-secondary" onClick={() => setEditingAllocation(null)}>Cancel</button>
+                <button type="submit" className="btn btn-primary">Save Changes & Log Audit</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL 7: VIEW ALLOCATION DETAILS & AUDIT HISTORY */}
+      {viewingAllocation && (
+        <div className="modal-overlay">
+          <div className="glass-card modal-card" style={{ maxWidth: '580px', width: '92%', maxHeight: '88vh', overflowY: 'auto' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem', borderBottom: '1px solid var(--border-color)', paddingBottom: '0.65rem' }}>
+              <h2 style={{ fontSize: '1.15rem', margin: 0, fontWeight: 700 }}>
+                Allocation Details & Audit Trail
+              </h2>
+              <button type="button" onClick={() => setViewingAllocation(null)} style={{ background: 'none', border: 'none', cursor: 'pointer' }}>
+                <LucideX size={20} />
+              </button>
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.75rem', fontSize: '0.84rem', marginBottom: '1rem', background: 'rgba(255,255,255,0.65)', padding: '0.85rem', borderRadius: '8px', border: '1px solid var(--border-color)' }}>
+              <div><strong>Worker / Pool:</strong> {viewingAllocation.workerName || viewingAllocation.agencyId || 'Agency Pool'}</div>
+              <div><strong>Worker ID:</strong> {viewingAllocation.workerId || 'Legacy Agency'}</div>
+              <div><strong>Staffing Role:</strong> {viewingAllocation.laborType}</div>
+              <div><strong>Event & Shift:</strong> {viewingAllocation.eventId} ({viewingAllocation.shiftName || 'Full Day'})</div>
+              <div><strong>Shift Date:</strong> {viewingAllocation.shiftDate || 'Event Date'}</div>
+              <div><strong>Attendance:</strong> {viewingAllocation.attStatus}</div>
+              <div><strong>Formula:</strong> {viewingAllocation.count || 1} × {viewingAllocation.shifts} × {formatCurrency(viewingAllocation.derivedRate)}</div>
+              <div><strong>Total Wage:</strong> <strong style={{ color: 'var(--color-primary)' }}>{formatCurrency(viewingAllocation.totalPayout)}</strong></div>
+            </div>
+
+            <h3 style={{ fontSize: '0.95rem', marginBottom: '0.5rem', fontWeight: 700 }}>Audit History</h3>
+            <div className="table-container">
+              <table className="custom-table" style={{ fontSize: '0.78rem' }}>
+                <thead>
+                  <tr>
+                    <th>Timestamp</th>
+                    <th>Action</th>
+                    <th>Changed By</th>
+                    <th>Rate Change</th>
+                    <th>Total Change</th>
+                    <th>Notes</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(viewingAllocation.auditHistory || []).map((entry, idx) => (
+                    <tr key={idx}>
+                      <td>{entry.timestamp ? new Date(entry.timestamp).toLocaleString('en-IN') : '—'}</td>
+                      <td style={{ fontWeight: 600 }}>{entry.action}</td>
+                      <td>{entry.changedBy}</td>
+                      <td>
+                        {entry.previousRate !== undefined && entry.newRate !== undefined
+                          ? `${formatCurrency(entry.previousRate)} → ${formatCurrency(entry.newRate)}`
+                          : '—'}
+                      </td>
+                      <td>
+                        {entry.previousTotal !== undefined && entry.newTotal !== undefined
+                          ? `${formatCurrency(entry.previousTotal)} → ${formatCurrency(entry.newTotal)}`
+                          : '—'}
+                      </td>
+                      <td>{entry.reason || '—'}</td>
+                    </tr>
+                  ))}
+                  {(!viewingAllocation.auditHistory || viewingAllocation.auditHistory.length === 0) && (
+                    <tr>
+                      <td colSpan={6} style={{ textAlign: 'center', padding: '1rem', color: 'var(--text-secondary)' }}>
+                        Initial legacy allocation record (no edit history recorded).
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '1rem' }}>
+              <button type="button" className="btn btn-primary" onClick={() => setViewingAllocation(null)}>Close</button>
+            </div>
           </div>
         </div>
       )}
