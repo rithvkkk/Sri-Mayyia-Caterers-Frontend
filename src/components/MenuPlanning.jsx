@@ -4,7 +4,7 @@ import {
   ClipboardCopy, Package, ArrowRight, ShieldAlert, CheckCircle, CheckCircle2,
   HelpCircle, Save, MessageSquare, Tag, Sparkles, AlertCircle, 
   Search, Utensils, Award, ShieldCheck, Flame, BookOpen, Layers, Brain, Download, Printer, FileText, X, Check, Loader2,
-  ArrowUp, ArrowDown, ArrowUpDown
+  ArrowUp, ArrowDown, ArrowUpDown, ChevronDown, ChevronRight, GripVertical, Eye
 } from 'lucide-react';
 import { generateOccasionMenuPdf, downloadPdfBlob, printPdfBlob, resolveEventVenue, MENU_OCCASION_TEMPLATES } from '../utils/pdfGenerator';
 import { MASTER_MENU_CATEGORIES, LIVE_STATION_CATEGORIES } from '../utils/mockData';
@@ -177,6 +177,11 @@ const MenuPlanning = () => {
   const [reorderSections, setReorderSections] = useState([]);
   const [reorderSaving, setReorderSaving] = useState(false);
   const [reorderToast, setReorderToast] = useState('');
+  const [collapsedCategories, setCollapsedCategories] = useState({});
+  const [reorderPreviewMode, setReorderPreviewMode] = useState(false);
+  const [dragPayload, setDragPayload] = useState(null);
+  const [dragOverKey, setDragOverKey] = useState('');
+  const [isDefaultHierarchyReset, setIsDefaultHierarchyReset] = useState(false);
 
   const isEditable = currentRole === 'Admin' || currentRole === 'HR' || currentRole === 'HR Manager' || currentRole === 'Manager' || isSalesExec;
   const currentEvent = visibleEvents.find(e => e.id === selectedEventId) || visibleEvents[0];
@@ -440,22 +445,42 @@ const MenuPlanning = () => {
     const resolved = resolveDishObjects(selectedSub.menuItems || [], dishes);
     const { sections } = getOrderedMenuSections(resolved, {
       customCategoryOrder: selectedSub.categoryOrder,
-      customDishOrder: selectedSub.dishOrder
+      customDishOrder: selectedSub.dishOrder,
+      menuHierarchy: selectedSub.menuHierarchy
     });
     setReorderSections(sections || []);
+    setCollapsedCategories({});
+    setReorderPreviewMode(false);
+    setDragPayload(null);
+    setDragOverKey('');
+    setIsDefaultHierarchyReset(false);
     setIsReorderModalOpen(true);
     setReorderToast('');
   };
 
+  const toggleCategoryCollapse = (catName) => {
+    setCollapsedCategories(prev => ({ ...prev, [catName]: !prev[catName] }));
+  };
+
+  const setAllCategoriesCollapsed = (collapsed) => {
+    const next = {};
+    reorderSections.forEach(s => {
+      next[s.category] = collapsed;
+    });
+    setCollapsedCategories(next);
+  };
+
   const moveCategory = (fromIdx, toIdx) => {
-    if (toIdx < 0 || toIdx >= reorderSections.length) return;
+    if (fromIdx === toIdx || toIdx < 0 || toIdx >= reorderSections.length) return;
     const updated = [...reorderSections];
     const [moved] = updated.splice(fromIdx, 1);
     updated.splice(toIdx, 0, moved);
+    setIsDefaultHierarchyReset(false);
     setReorderSections(updated);
   };
 
   const moveSubcategory = (catIdx, fromSubIdx, toSubIdx) => {
+    if (fromSubIdx === toSubIdx) return;
     const updated = [...reorderSections];
     const cat = { ...updated[catIdx] };
     const subcats = [...cat.subcategories];
@@ -465,10 +490,12 @@ const MenuPlanning = () => {
     cat.subcategories = subcats;
     cat.items = subcats.flatMap(s => s.items);
     updated[catIdx] = cat;
+    setIsDefaultHierarchyReset(false);
     setReorderSections(updated);
   };
 
   const moveDish = (catIdx, subIdx, fromDishIdx, toDishIdx) => {
+    if (fromDishIdx === toDishIdx) return;
     const updated = [...reorderSections];
     const cat = { ...updated[catIdx] };
     const subcats = [...cat.subcategories];
@@ -482,7 +509,70 @@ const MenuPlanning = () => {
     cat.subcategories = subcats;
     cat.items = subcats.flatMap(s => s.items);
     updated[catIdx] = cat;
+    setIsDefaultHierarchyReset(false);
     setReorderSections(updated);
+  };
+
+  // Move a dish from one category/subcategory to any target category/subcategory
+  const moveDishToTarget = (fromCatIdx, fromSubIdx, fromDishIdx, toCatIdx, toSubIdx = 0, toDishIdx = null) => {
+    const updated = reorderSections.map(sec => ({
+      ...sec,
+      subcategories: sec.subcategories.map(sc => ({ ...sc, items: [...sc.items] })),
+      items: [...(sec.items || [])]
+    }));
+
+    const srcSub = updated[fromCatIdx]?.subcategories?.[fromSubIdx];
+    if (!srcSub || !srcSub.items[fromDishIdx]) return;
+    const [movedDish] = srcSub.items.splice(fromDishIdx, 1);
+
+    const targetCat = updated[toCatIdx];
+    if (!targetCat) return;
+    if (!targetCat.subcategories || targetCat.subcategories.length === 0) {
+      targetCat.subcategories = [{ title: movedDish.subCategory || 'General Items', subCategory: movedDish.subCategory || 'General Items', items: [] }];
+    }
+    const safeToSubIdx = Math.min(Math.max(0, toSubIdx), targetCat.subcategories.length - 1);
+    const destItems = targetCat.subcategories[safeToSubIdx].items;
+    const insertIdx = toDishIdx === null || toDishIdx > destItems.length ? destItems.length : Math.max(0, toDishIdx);
+    destItems.splice(insertIdx, 0, movedDish);
+
+    // Clean empty subcategories & empty categories, and recompute flat items
+    const cleaned = updated
+      .map(sec => {
+        const nonEmptySubs = sec.subcategories.filter(sc => sc.items.length > 0);
+        return {
+          ...sec,
+          subcategories: nonEmptySubs,
+          subGroups: nonEmptySubs,
+          items: nonEmptySubs.flatMap(sc => sc.items)
+        };
+      })
+      .filter(sec => sec.items.length > 0);
+
+    setIsDefaultHierarchyReset(false);
+    setReorderSections(cleaned);
+  };
+
+  const handleReorderDrop = (target) => {
+    setDragOverKey('');
+    if (!dragPayload || !target) return;
+    if (dragPayload.type === 'category' && target.type === 'category') {
+      moveCategory(dragPayload.catIdx, target.catIdx);
+    } else if (dragPayload.type === 'subcategory' && target.type === 'subcategory' && dragPayload.catIdx === target.catIdx) {
+      moveSubcategory(target.catIdx, dragPayload.subIdx, target.subIdx);
+    } else if (dragPayload.type === 'dish') {
+      if (target.type === 'dish') {
+        if (dragPayload.catIdx === target.catIdx && dragPayload.subIdx === target.subIdx) {
+          moveDish(target.catIdx, target.subIdx, dragPayload.dishIdx, target.dishIdx);
+        } else {
+          moveDishToTarget(dragPayload.catIdx, dragPayload.subIdx, dragPayload.dishIdx, target.catIdx, target.subIdx, target.dishIdx);
+        }
+      } else if (target.type === 'subcategory') {
+        moveDishToTarget(dragPayload.catIdx, dragPayload.subIdx, dragPayload.dishIdx, target.catIdx, target.subIdx, null);
+      } else if (target.type === 'category') {
+        moveDishToTarget(dragPayload.catIdx, dragPayload.subIdx, dragPayload.dishIdx, target.catIdx, 0, null);
+      }
+    }
+    setDragPayload(null);
   };
 
   const handleResetToStandardHierarchy = () => {
@@ -490,11 +580,13 @@ const MenuPlanning = () => {
     const resolved = resolveDishObjects(selectedSub.menuItems || [], dishes);
     const { sections } = getOrderedMenuSections(resolved, {
       customCategoryOrder: null,
-      customDishOrder: null
+      customDishOrder: null,
+      menuHierarchy: null
     });
     setReorderSections(sections || []);
-    setReorderToast('Reset to Standard 18-tier Hierarchy');
-    setTimeout(() => setReorderToast(''), 3000);
+    setIsDefaultHierarchyReset(true);
+    setReorderToast('Restored default hierarchy. Click Save Arrangement to persist.');
+    setTimeout(() => setReorderToast(''), 3500);
   };
 
   const handleSaveMenuOrder = async () => {
@@ -503,23 +595,47 @@ const MenuPlanning = () => {
     try {
       const newCategoryOrder = reorderSections.map(s => s.category);
       const newDishOrder = [];
-      reorderSections.forEach(cat => {
-        cat.subcategories.forEach(sub => {
-          sub.items.forEach(dish => {
-            const id = dish._id ? String(dish._id) : (dish.id ? String(dish.id) : '');
-            if (id && !newDishOrder.includes(id)) {
-              newDishOrder.push(id);
-            }
+      const newMenuHierarchy = isDefaultHierarchyReset
+        ? []
+        : reorderSections.map(sec => {
+            const catDishIds = [];
+            const subcategories = (sec.subcategories || []).map(sub => {
+              const subDishIds = [];
+              (sub.items || []).forEach(dish => {
+                const id = dish._id ? String(dish._id) : (dish.id ? String(dish.id) : '');
+                if (id) {
+                  if (!subDishIds.includes(id)) subDishIds.push(id);
+                  if (!catDishIds.includes(id)) catDishIds.push(id);
+                  if (!newDishOrder.includes(id)) newDishOrder.push(id);
+                }
+              });
+              return { title: sub.title || 'General Items', dishIds: subDishIds };
+            }).filter(sc => sc.dishIds.length > 0);
+            return {
+              category: sec.category,
+              subcategories,
+              dishIds: catDishIds
+            };
+          }).filter(cat => cat.dishIds.length > 0);
+
+      if (isDefaultHierarchyReset) {
+        reorderSections.forEach(cat => {
+          (cat.subcategories || []).forEach(sub => {
+            (sub.items || []).forEach(dish => {
+              const id = dish._id ? String(dish._id) : (dish.id ? String(dish.id) : '');
+              if (id && !newDishOrder.includes(id)) newDishOrder.push(id);
+            });
           });
         });
-      });
+      }
 
       const updatedSubFunctions = (draftSubFunctions || currentEvent.subFunctions || []).map(sf => {
         if (sf.id === selectedSub.id) {
           return {
             ...sf,
-            categoryOrder: newCategoryOrder,
-            dishOrder: newDishOrder
+            categoryOrder: isDefaultHierarchyReset ? [] : newCategoryOrder,
+            dishOrder: isDefaultHierarchyReset ? [] : newDishOrder,
+            menuHierarchy: newMenuHierarchy
           };
         }
         return sf;
@@ -536,11 +652,11 @@ const MenuPlanning = () => {
       await updateEvent(updatedEvent);
       setTimeout(() => refreshEventTotals(selectedEventId), 50);
 
-      setReorderToast('Menu order saved permanently to database!');
+      setReorderToast('Menu hierarchy saved to database!');
       setTimeout(() => {
         setIsReorderModalOpen(false);
         setReorderToast('');
-      }, 1200);
+      }, 1000);
     } catch (err) {
       console.error('Failed to save menu order:', err);
       setReorderToast('Failed to save order: ' + (err.message || 'Unknown error'));
@@ -1789,249 +1905,422 @@ const getDiningOrderIndex = (catName, menuCats = []) => {
             </div>
 
             {/* Quick Actions & Status Banner */}
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', marginBottom: '1rem', flexWrap: 'wrap', background: 'rgba(248, 250, 252, 0.9)', padding: '0.6rem 0.8rem', borderRadius: '8px', border: '1px solid var(--border-color)' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', marginBottom: '0.85rem', flexWrap: 'wrap', background: 'rgba(248, 250, 252, 0.9)', padding: '0.6rem 0.8rem', borderRadius: '8px', border: '1px solid var(--border-color)' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
                 <button
                   type="button"
                   className="btn btn-secondary btn-small"
                   onClick={handleResetToStandardHierarchy}
-                  style={{ fontSize: '0.76rem', fontWeight: 600, display: 'flex', alignItems: 'center', gap: '0.35rem' }}
-                  title="Reset session to standard 18-tier hierarchy (Welcome Drinks -> Mains -> Desserts)"
+                  style={{ fontSize: '0.75rem', fontWeight: 600, display: 'flex', alignItems: 'center', gap: '0.3rem' }}
+                  title="Restore default course hierarchy"
                 >
-                  <Sparkles size={13} style={{ color: '#d97706' }} /> Reset to Standard 18-Tier Hierarchy
+                  <Sparkles size={13} style={{ color: '#d97706' }} /> Reset to Default
                 </button>
-                <span style={{ fontSize: '0.74rem', color: 'var(--text-secondary)' }}>
-                  Use arrows to reorder categories, subcategories, or individual dishes
-                </span>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-small"
+                  onClick={() => setAllCategoriesCollapsed(false)}
+                  style={{ fontSize: '0.74rem', padding: '0.28rem 0.55rem' }}
+                >
+                  Expand All
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-small"
+                  onClick={() => setAllCategoriesCollapsed(true)}
+                  style={{ fontSize: '0.74rem', padding: '0.28rem 0.55rem' }}
+                >
+                  Collapse All
+                </button>
+                <button
+                  type="button"
+                  className={`btn btn-small ${reorderPreviewMode ? 'btn-primary' : 'btn-secondary'}`}
+                  onClick={() => setReorderPreviewMode(prev => !prev)}
+                  style={{ fontSize: '0.75rem', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '0.3rem' }}
+                >
+                  <Eye size={13} /> {reorderPreviewMode ? 'Back to Editor' : 'Preview Arrangement'}
+                </button>
               </div>
-              {reorderToast && (
-                <span className="badge badge-success" style={{ fontSize: '0.75rem', padding: '0.25rem 0.6rem' }}>
-                  {reorderToast}
-                </span>
-              )}
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                {reorderToast && (
+                  <span className="badge badge-success" style={{ fontSize: '0.75rem', padding: '0.25rem 0.6rem' }}>
+                    {reorderToast}
+                  </span>
+                )}
+              </div>
             </div>
 
-            {/* Scrollable Reordering Tree */}
+            {!reorderPreviewMode && (
+              <div style={{ fontSize: '0.74rem', color: 'var(--text-secondary)', marginBottom: '0.6rem', display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
+                <GripVertical size={13} />
+                <span>Drag and drop Categories, Subcategories, or Dishes to reorder or move dishes across categories, or use the quick arrows &amp; category selector.</span>
+              </div>
+            )}
+
+            {/* Scrollable Body: Editor Tree OR Final PDF Arrangement Preview */}
             <div style={{ flex: 1, overflowY: 'auto', paddingRight: '0.4rem', display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
               {reorderSections.length === 0 ? (
                 <div style={{ textAlign: 'center', padding: '3rem', color: 'var(--text-secondary)' }}>
                   <Utensils size={40} style={{ opacity: 0.3, marginBottom: '0.5rem' }} />
                   <p>No dishes currently in this session. Add dishes to rearrange their hierarchy.</p>
                 </div>
-              ) : (
-                reorderSections.map((sec, catIdx) => (
-                  <div
-                    key={`reorder-cat-${sec.category || catIdx}`}
-                    style={{
-                      border: '1px solid #cbd5e1',
-                      borderRadius: '8px',
-                      background: '#ffffff',
-                      boxShadow: '0 1px 3px rgba(0,0,0,0.05)',
-                      overflow: 'hidden'
-                    }}
-                  >
-                    {/* Category Header */}
-                    <div style={{
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                      background: '#f1f5f9',
-                      padding: '0.55rem 0.85rem',
-                      borderBottom: '1px solid #e2e8f0'
-                    }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                        <span style={{
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          justifyContent: 'center',
-                          width: '24px',
-                          height: '24px',
-                          borderRadius: '50%',
-                          background: 'var(--color-primary)',
-                          color: '#ffffff',
-                          fontSize: '0.75rem',
-                          fontWeight: 700
-                        }}>
-                          {catIdx + 1}
-                        </span>
-                        <strong style={{ fontSize: '0.92rem', color: '#0f172a' }}>{sec.category}</strong>
-                        <span className="badge badge-info" style={{ fontSize: '0.7rem' }}>
-                          {sec.items?.length || 0} {sec.items?.length === 1 ? 'dish' : 'dishes'}
-                        </span>
-                      </div>
-                      <div style={{ display: 'flex', gap: '0.3rem' }}>
-                        <button
-                          type="button"
-                          className="btn btn-secondary btn-small"
-                          disabled={catIdx === 0}
-                          onClick={() => moveCategory(catIdx, catIdx - 1)}
-                          style={{ padding: '0.2rem 0.45rem', fontSize: '0.72rem' }}
-                          title="Move Category Up"
-                        >
-                          <ArrowUp size={13} />
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-secondary btn-small"
-                          disabled={catIdx === reorderSections.length - 1}
-                          onClick={() => moveCategory(catIdx, catIdx + 1)}
-                          style={{ padding: '0.2rem 0.45rem', fontSize: '0.72rem' }}
-                          title="Move Category Down"
-                        >
-                          <ArrowDown size={13} />
-                        </button>
-                      </div>
+              ) : reorderPreviewMode ? (
+                <div style={{ border: '1px solid rgba(210, 180, 130, 0.7)', borderRadius: '10px', padding: '1.15rem', background: '#fffdf7' }}>
+                  <div style={{ textAlign: 'center', borderBottom: '1px solid rgba(180, 145, 85, 0.45)', paddingBottom: '0.65rem', marginBottom: '0.9rem' }}>
+                    <div style={{ fontSize: '1rem', fontWeight: 800, color: 'var(--color-primary)' }}>
+                      FINAL PDF MENU HIERARCHY PREVIEW — {selectedSub?.name?.toUpperCase()}
                     </div>
-
-                    {/* Subcategories */}
-                    <div style={{ padding: '0.6rem 0.75rem', display: 'flex', flexDirection: 'column', gap: '0.6rem' }}>
-                      {(sec.subcategories || []).map((subcat, subIdx) => (
-                        <div
-                          key={`reorder-sub-${sec.category}-${subcat.title}-${subIdx}`}
-                          style={{
-                            border: '1px solid #e2e8f0',
-                            borderRadius: '6px',
-                            background: '#fafafa',
-                            padding: '0.45rem 0.6rem'
-                          }}
-                        >
-                          {/* Subcategory Row */}
-                          <div style={{
-                            display: 'flex',
-                            justifyContent: 'space-between',
-                            alignItems: 'center',
-                            marginBottom: '0.4rem',
-                            paddingBottom: '0.3rem',
-                            borderBottom: '1px dashed #e2e8f0'
-                          }}>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
-                              <span style={{ fontSize: '0.8rem', fontWeight: 700, color: '#334155' }}>
-                                📂 {subcat.title}
-                              </span>
-                              <span style={{ fontSize: '0.7rem', color: 'var(--text-secondary)' }}>
-                                ({subcat.items?.length || 0})
-                              </span>
-                            </div>
-                            <div style={{ display: 'flex', gap: '0.25rem' }}>
-                              <button
-                                type="button"
-                                className="btn btn-secondary btn-small"
-                                disabled={subIdx === 0}
-                                onClick={() => moveSubcategory(catIdx, subIdx, subIdx - 1)}
-                                style={{ padding: '0.15rem 0.4rem', fontSize: '0.68rem' }}
-                                title="Move Subcategory Up"
-                              >
-                                <ArrowUp size={11} />
-                              </button>
-                              <button
-                                type="button"
-                                className="btn btn-secondary btn-small"
-                                disabled={subIdx === (sec.subcategories.length - 1)}
-                                onClick={() => moveSubcategory(catIdx, subIdx, subIdx + 1)}
-                                style={{ padding: '0.15rem 0.4rem', fontSize: '0.68rem' }}
-                                title="Move Subcategory Down"
-                              >
-                                <ArrowDown size={11} />
-                              </button>
-                            </div>
+                    <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
+                      {reorderSections.length} Categories • {reorderSections.reduce((s, c) => s + (c.items?.length || 0), 0)} Dishes (Exact Print Sequence)
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
+                    {reorderSections.map((sec, catIdx) => (
+                      <div key={`prev-cat-${sec.category}-${catIdx}`} style={{ background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '8px', padding: '0.75rem 0.9rem' }}>
+                        <div style={{ fontWeight: 800, fontSize: '0.9rem', color: 'var(--color-primary)', borderBottom: '1px solid #f1f5f9', paddingBottom: '0.35rem', marginBottom: '0.5rem' }}>
+                          {catIdx + 1}. {sec.category} ({sec.items?.length || 0})
+                        </div>
+                        {(sec.subcategories || []).map((subcat, subIdx) => (
+                          <div key={`prev-sub-${sec.category}-${subcat.title}-${subIdx}`} style={{ marginBottom: '0.45rem', paddingLeft: '0.5rem' }}>
+                            {(sec.subcategories.length > 1 || (subcat.title && subcat.title !== 'General Items')) && (
+                              <div style={{ fontSize: '0.74rem', fontWeight: 700, color: '#475569', marginBottom: '0.2rem' }}>
+                                {subcat.title}
+                              </div>
+                            )}
+                            <ol style={{ margin: 0, paddingLeft: '1.25rem', fontSize: '0.8rem', color: '#1e293b', display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '0.25rem 1.25rem' }}>
+                              {(subcat.items || []).map((d, di) => (
+                                <li key={`prev-dish-${d.id || d._id || di}`} style={{ fontWeight: 600 }}>
+                                  {d.name}
+                                </li>
+                              ))}
+                            </ol>
                           </div>
+                        ))}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ) : (
+                reorderSections.map((sec, catIdx) => {
+                  const isCollapsed = Boolean(collapsedCategories[sec.category]);
+                  const catDropKey = `cat-${catIdx}`;
+                  return (
+                    <div
+                      key={`reorder-cat-${sec.category || catIdx}`}
+                      draggable
+                      onDragStart={(e) => {
+                        e.stopPropagation();
+                        setDragPayload({ type: 'category', catIdx });
+                      }}
+                      onDragEnd={() => { setDragPayload(null); setDragOverKey(''); }}
+                      onDragOver={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setDragOverKey(catDropKey);
+                      }}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        handleReorderDrop({ type: 'category', catIdx });
+                      }}
+                      style={{
+                        border: dragOverKey === catDropKey ? '2px dashed var(--color-primary)' : '1px solid #cbd5e1',
+                        borderRadius: '8px',
+                        background: '#ffffff',
+                        boxShadow: '0 1px 3px rgba(0,0,0,0.05)',
+                        overflow: 'hidden'
+                      }}
+                    >
+                      {/* Category Header */}
+                      <div style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        background: '#f1f5f9',
+                        padding: '0.55rem 0.85rem',
+                        borderBottom: isCollapsed ? 'none' : '1px solid #e2e8f0',
+                        cursor: 'grab'
+                      }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                          <GripVertical size={15} style={{ color: '#64748b' }} />
+                          <button
+                            type="button"
+                            onClick={() => toggleCategoryCollapse(sec.category)}
+                            style={{ background: 'none', border: 'none', padding: '0.1rem', cursor: 'pointer', color: '#334155', display: 'flex', alignItems: 'center' }}
+                            title={isCollapsed ? 'Expand Category' : 'Collapse Category'}
+                          >
+                            {isCollapsed ? <ChevronRight size={16} /> : <ChevronDown size={16} />}
+                          </button>
+                          <span style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            width: '22px',
+                            height: '22px',
+                            borderRadius: '50%',
+                            background: 'var(--color-primary)',
+                            color: '#ffffff',
+                            fontSize: '0.72rem',
+                            fontWeight: 700
+                          }}>
+                            {catIdx + 1}
+                          </span>
+                          <strong style={{ fontSize: '0.9rem', color: '#0f172a' }}>{sec.category}</strong>
+                          <span className="badge badge-info" style={{ fontSize: '0.7rem' }}>
+                            {sec.items?.length || 0} {sec.items?.length === 1 ? 'dish' : 'dishes'}
+                          </span>
+                        </div>
+                        <div style={{ display: 'flex', gap: '0.3rem' }}>
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-small"
+                            disabled={catIdx === 0}
+                            onClick={() => moveCategory(catIdx, catIdx - 1)}
+                            style={{ padding: '0.2rem 0.45rem', fontSize: '0.72rem' }}
+                            title="Move Category Up"
+                          >
+                            <ArrowUp size={13} />
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-small"
+                            disabled={catIdx === reorderSections.length - 1}
+                            onClick={() => moveCategory(catIdx, catIdx + 1)}
+                            style={{ padding: '0.2rem 0.45rem', fontSize: '0.72rem' }}
+                            title="Move Category Down"
+                          >
+                            <ArrowDown size={13} />
+                          </button>
+                        </div>
+                      </div>
 
-                          {/* Individual Dishes inside Subcategory */}
-                          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem' }}>
-                            {(subcat.items || []).map((dish, dishIdx) => {
-                              const isVeg = !dish.nonVeg && (!dish.dietary || !dish.dietary.includes('Non-Veg'));
-                              const isSig = dish.isSignature || dish.signature || (dish.dietary && dish.dietary.includes('Special Signature'));
-                              return (
-                                <div
-                                  key={`reorder-dish-${dish.id || dish._id || dishIdx}`}
-                                  style={{
-                                    display: 'flex',
-                                    justifyContent: 'space-between',
-                                    alignItems: 'center',
-                                    background: '#ffffff',
-                                    padding: '0.35rem 0.6rem',
-                                    borderRadius: '5px',
-                                    border: '1px solid #f1f5f9'
-                                  }}
-                                >
-                                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', minWidth: 0, flex: 1 }}>
-                                    <span style={{
-                                      width: '10px',
-                                      height: '10px',
-                                      borderRadius: '2px',
-                                      display: 'inline-block',
-                                      border: isVeg ? '2px solid #16a34a' : '2px solid #dc2626',
-                                      position: 'relative'
-                                    }}>
-                                      <span style={{
-                                        width: '4px',
-                                        height: '4px',
-                                        borderRadius: '50%',
-                                        backgroundColor: isVeg ? '#16a34a' : '#dc2626',
-                                        position: 'absolute',
-                                        top: '50%',
-                                        left: '50%',
-                                        transform: 'translate(-50%, -50%)'
-                                      }} />
+                      {/* Subcategories */}
+                      {!isCollapsed && (
+                        <div style={{ padding: '0.6rem 0.75rem', display: 'flex', flexDirection: 'column', gap: '0.6rem' }}>
+                          {(sec.subcategories || []).map((subcat, subIdx) => {
+                            const subDropKey = `sub-${catIdx}-${subIdx}`;
+                            return (
+                              <div
+                                key={`reorder-sub-${sec.category}-${subcat.title}-${subIdx}`}
+                                draggable
+                                onDragStart={(e) => {
+                                  e.stopPropagation();
+                                  setDragPayload({ type: 'subcategory', catIdx, subIdx });
+                                }}
+                                onDragEnd={() => { setDragPayload(null); setDragOverKey(''); }}
+                                onDragOver={(e) => {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  setDragOverKey(subDropKey);
+                                }}
+                                onDrop={(e) => {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  handleReorderDrop({ type: 'subcategory', catIdx, subIdx });
+                                }}
+                                style={{
+                                  border: dragOverKey === subDropKey ? '2px dashed #3b82f6' : '1px solid #e2e8f0',
+                                  borderRadius: '6px',
+                                  background: '#fafafa',
+                                  padding: '0.45rem 0.6rem'
+                                }}
+                              >
+                                {/* Subcategory Row */}
+                                <div style={{
+                                  display: 'flex',
+                                  justifyContent: 'space-between',
+                                  alignItems: 'center',
+                                  marginBottom: '0.4rem',
+                                  paddingBottom: '0.3rem',
+                                  borderBottom: '1px dashed #e2e8f0',
+                                  cursor: 'grab'
+                                }}>
+                                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
+                                    <GripVertical size={13} style={{ color: '#94a3b8' }} />
+                                    <span style={{ fontSize: '0.8rem', fontWeight: 700, color: '#334155' }}>
+                                      {subcat.title}
                                     </span>
-                                    <span style={{ fontSize: '0.82rem', fontWeight: 600, color: '#1e293b', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                                      {dish.name}
+                                    <span style={{ fontSize: '0.7rem', color: 'var(--text-secondary)' }}>
+                                      ({subcat.items?.length || 0})
                                     </span>
-                                    {isSig && (
-                                      <span className="badge badge-warning" style={{ fontSize: '0.65rem', padding: '0.1rem 0.35rem' }}>
-                                        ★ Signature
-                                      </span>
-                                    )}
-                                    {dish.dishNumber && (
-                                      <span style={{ fontSize: '0.68rem', color: '#94a3b8', fontFamily: 'monospace' }}>
-                                        [{dish.dishNumber}]
-                                      </span>
-                                    )}
                                   </div>
-                                  <div style={{ display: 'flex', gap: '0.2rem', alignItems: 'center' }}>
+                                  <div style={{ display: 'flex', gap: '0.25rem' }}>
                                     <button
                                       type="button"
                                       className="btn btn-secondary btn-small"
-                                      disabled={dishIdx === 0}
-                                      onClick={() => moveDish(catIdx, subIdx, dishIdx, dishIdx - 1)}
-                                      style={{ padding: '0.15rem 0.35rem', fontSize: '0.68rem' }}
-                                      title="Move Dish Up"
+                                      disabled={subIdx === 0}
+                                      onClick={() => moveSubcategory(catIdx, subIdx, subIdx - 1)}
+                                      style={{ padding: '0.15rem 0.4rem', fontSize: '0.68rem' }}
+                                      title="Move Subcategory Up"
                                     >
                                       <ArrowUp size={11} />
                                     </button>
                                     <button
                                       type="button"
                                       className="btn btn-secondary btn-small"
-                                      disabled={dishIdx === (subcat.items.length - 1)}
-                                      onClick={() => moveDish(catIdx, subIdx, dishIdx, dishIdx + 1)}
-                                      style={{ padding: '0.15rem 0.35rem', fontSize: '0.68rem' }}
-                                      title="Move Dish Down"
+                                      disabled={subIdx === (sec.subcategories.length - 1)}
+                                      onClick={() => moveSubcategory(catIdx, subIdx, subIdx + 1)}
+                                      style={{ padding: '0.15rem 0.4rem', fontSize: '0.68rem' }}
+                                      title="Move Subcategory Down"
                                     >
                                       <ArrowDown size={11} />
                                     </button>
                                   </div>
                                 </div>
-                              );
-                            })}
-                          </div>
+
+                                {/* Individual Dishes inside Subcategory */}
+                                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem' }}>
+                                  {(subcat.items || []).map((dish, dishIdx) => {
+                                    const isVeg = !dish.nonVeg && (!dish.dietary || !dish.dietary.includes('Non-Veg'));
+                                    const isSig = dish.isSignature || dish.signature || (dish.dietary && dish.dietary.includes('Special Signature'));
+                                    const dishDropKey = `dish-${catIdx}-${subIdx}-${dishIdx}`;
+                                    return (
+                                      <div
+                                        key={`reorder-dish-${dish.id || dish._id || dishIdx}`}
+                                        draggable
+                                        onDragStart={(e) => {
+                                          e.stopPropagation();
+                                          setDragPayload({ type: 'dish', catIdx, subIdx, dishIdx });
+                                        }}
+                                        onDragEnd={() => { setDragPayload(null); setDragOverKey(''); }}
+                                        onDragOver={(e) => {
+                                          e.preventDefault();
+                                          e.stopPropagation();
+                                          setDragOverKey(dishDropKey);
+                                        }}
+                                        onDrop={(e) => {
+                                          e.preventDefault();
+                                          e.stopPropagation();
+                                          handleReorderDrop({ type: 'dish', catIdx, subIdx, dishIdx });
+                                        }}
+                                        style={{
+                                          display: 'flex',
+                                          justifyContent: 'space-between',
+                                          alignItems: 'center',
+                                          flexWrap: 'wrap',
+                                          gap: '0.4rem',
+                                          background: '#ffffff',
+                                          padding: '0.35rem 0.6rem',
+                                          borderRadius: '5px',
+                                          border: dragOverKey === dishDropKey ? '2px dashed var(--color-primary)' : '1px solid #f1f5f9',
+                                          cursor: 'grab'
+                                        }}
+                                      >
+                                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', minWidth: '160px', flex: 1 }}>
+                                          <GripVertical size={12} style={{ color: '#94a3b8', flexShrink: 0 }} />
+                                          <span style={{
+                                            width: '10px',
+                                            height: '10px',
+                                            borderRadius: '2px',
+                                            display: 'inline-block',
+                                            flexShrink: 0,
+                                            border: isVeg ? '2px solid #16a34a' : '2px solid #dc2626',
+                                            position: 'relative'
+                                          }}>
+                                            <span style={{
+                                              width: '4px',
+                                              height: '4px',
+                                              borderRadius: '50%',
+                                              backgroundColor: isVeg ? '#16a34a' : '#dc2626',
+                                              position: 'absolute',
+                                              top: '50%',
+                                              left: '50%',
+                                              transform: 'translate(-50%, -50%)'
+                                            }} />
+                                          </span>
+                                          <span style={{ fontSize: '0.82rem', fontWeight: 600, color: '#1e293b', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                            {dish.name}
+                                          </span>
+                                          {isSig && (
+                                            <span className="badge badge-warning" style={{ fontSize: '0.65rem', padding: '0.1rem 0.35rem' }}>
+                                              ★ Signature
+                                            </span>
+                                          )}
+                                          {dish.dishNumber && (
+                                            <span style={{ fontSize: '0.68rem', color: '#94a3b8', fontFamily: 'monospace' }}>
+                                              [{dish.dishNumber}]
+                                            </span>
+                                          )}
+                                        </div>
+                                        <div style={{ display: 'flex', gap: '0.25rem', alignItems: 'center' }}>
+                                          {reorderSections.length > 1 && (
+                                            <select
+                                              value={catIdx}
+                                              onChange={(e) => moveDishToTarget(catIdx, subIdx, dishIdx, parseInt(e.target.value, 10), 0, null)}
+                                              title="Move dish to another category"
+                                              style={{
+                                                fontSize: '0.68rem',
+                                                padding: '0.15rem 0.35rem',
+                                                borderRadius: '4px',
+                                                border: '1px solid #cbd5e1',
+                                                background: '#f8fafc',
+                                                color: '#334155',
+                                                maxWidth: '130px'
+                                              }}
+                                            >
+                                              {reorderSections.map((targetSec, tIdx) => (
+                                                <option key={`move-opt-${targetSec.category}-${tIdx}`} value={tIdx}>
+                                                  {tIdx === catIdx ? `In: ${targetSec.category}` : `Move -> ${targetSec.category}`}
+                                                </option>
+                                              ))}
+                                            </select>
+                                          )}
+                                          <button
+                                            type="button"
+                                            className="btn btn-secondary btn-small"
+                                            disabled={dishIdx === 0}
+                                            onClick={() => moveDish(catIdx, subIdx, dishIdx, dishIdx - 1)}
+                                            style={{ padding: '0.15rem 0.35rem', fontSize: '0.68rem' }}
+                                            title="Move Dish Up"
+                                          >
+                                            <ArrowUp size={11} />
+                                          </button>
+                                          <button
+                                            type="button"
+                                            className="btn btn-secondary btn-small"
+                                            disabled={dishIdx === (subcat.items.length - 1)}
+                                            onClick={() => moveDish(catIdx, subIdx, dishIdx, dishIdx + 1)}
+                                            style={{ padding: '0.15rem 0.35rem', fontSize: '0.68rem' }}
+                                            title="Move Dish Down"
+                                          >
+                                            <ArrowDown size={11} />
+                                          </button>
+                                        </div>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            );
+                          })}
                         </div>
-                      ))}
+                      )}
                     </div>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
 
             {/* Modal Footer */}
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '1rem', borderTop: '1px solid var(--border-color)', paddingTop: '0.75rem' }}>
-              <button
-                type="button"
-                className="btn btn-secondary"
-                onClick={() => setIsReorderModalOpen(false)}
-                disabled={reorderSaving}
-              >
-                Cancel
-              </button>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '1rem', borderTop: '1px solid var(--border-color)', paddingTop: '0.75rem', flexWrap: 'wrap', gap: '0.5rem' }}>
+              <div style={{ display: 'flex', gap: '0.5rem' }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => setIsReorderModalOpen(false)}
+                  disabled={reorderSaving}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={handleResetToStandardHierarchy}
+                  disabled={reorderSaving}
+                >
+                  Reset to Default
+                </button>
+              </div>
               <button
                 type="button"
                 className="btn btn-primary"
@@ -2040,7 +2329,7 @@ const getDiningOrderIndex = (catName, menuCats = []) => {
                 style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', fontWeight: 700, padding: '0.55rem 1.3rem' }}
               >
                 {reorderSaving ? <Loader2 size={16} className="spin" /> : <Save size={16} />}
-                {reorderSaving ? 'Saving Order to Database...' : 'Save & Apply Order'}
+                {reorderSaving ? 'Saving Arrangement...' : 'Save Arrangement'}
               </button>
             </div>
           </div>

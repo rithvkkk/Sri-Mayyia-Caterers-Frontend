@@ -1,10 +1,13 @@
 import React, { useContext, useState, useMemo } from 'react';
 import { AppContext } from '../context/AppContext';
+import { computeEventFinancialBreakdown } from '../utils/profitabilityLedger';
+import SearchableSelect from './Shared/SearchableSelect';
 import { 
   TrendingUp, Users, CalendarDays, IndianRupee, Lock, Award, 
   Download, Printer, Filter, PieChart as PieChartIcon, BarChart3, 
   DollarSign, Percent, ArrowUpRight, ArrowDownRight, Layers, Store, 
-  ShoppingBag, Truck, UserCheck, Building, Tag, FileText, ChevronDown 
+  ShoppingBag, Truck, UserCheck, Building, Tag, FileText, ChevronDown,
+  X, Eye, Search, AlertTriangle
 } from 'lucide-react';
 import { 
   XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, 
@@ -23,7 +26,15 @@ const CATEGORY_COLORS = {
 const PIE_PALETTE = ['#D2AC67', '#3B82F6', '#F59E0B', '#8B5CF6', '#EC4899', '#64748B', '#10B981', '#06B6D4'];
 
 const Reports = () => {
-  const { events = [], rawMaterials = [], suppliers = [], companyProfile, currentRole } = useContext(AppContext);
+  const {
+    events = [],
+    rawMaterials = [],
+    suppliers = [],
+    labourAttendance = [],
+    labourWorkers = [],
+    companyProfile,
+    currentRole
+  } = useContext(AppContext);
 
   const [activeTab, setActiveTab] = useState('expenses'); // 'expenses' | 'overview'
   const [dateFilterPreset, setDateFilterPreset] = useState('ALL'); // 'ALL' | 'THIS_MONTH' | 'LAST_MONTH' | 'THIS_QUARTER' | 'THIS_YEAR' | 'CUSTOM'
@@ -31,6 +42,12 @@ const Reports = () => {
   const [customEndDate, setCustomEndDate] = useState('');
   const [selectedEventType, setSelectedEventType] = useState('ALL');
   const [selectedVendorFilter, setSelectedVendorFilter] = useState('ALL');
+
+  // Event-Wise Profitability Ledger specific filters & drilldown state
+  const [ledgerEventFilter, setLedgerEventFilter] = useState('');
+  const [ledgerCustomerSearch, setLedgerCustomerSearch] = useState('');
+  const [ledgerProfitabilityFilter, setLedgerProfitabilityFilter] = useState('ALL');
+  const [expenseDrilldown, setExpenseDrilldown] = useState(null); // { type: 'material' | 'labour', event, financial }
 
   const roleLower = (currentRole || 'admin').toLowerCase();
   const isAdminOrFinance = !currentRole || roleLower === 'admin' || roleLower === 'hr' || roleLower === 'hr manager' || roleLower === 'accountant' || roleLower.includes('admin') || roleLower.includes('account');
@@ -107,6 +124,48 @@ const Reports = () => {
     });
   }, [events, dateFilterPreset, customStartDate, customEndDate, selectedEventType, selectedVendorFilter]);
 
+  // Compute per-event financial breakdown map using database records cleanly
+  const eventFinancialMap = useMemo(() => {
+    const map = new Map();
+    events.forEach(e => {
+      if (e && e.id) {
+        map.set(e.id, computeEventFinancialBreakdown(e, { labourAttendance, labourWorkers }));
+      }
+    });
+    return map;
+  }, [events, labourAttendance, labourWorkers]);
+
+  const ledgerEventOptions = useMemo(() => {
+    return events.map(e => ({
+      value: e.id,
+      label: `${e.id} - ${e.customer?.name || 'Customer'}`,
+      sublabel: `${e.eventType || 'Catering'} • ${e.date || 'No Date'}`,
+      keywords: `${e.id} ${e.customer?.name || ''} ${e.eventType || ''} ${e.date || ''}`
+    }));
+  }, [events]);
+
+  // Ledger-specific filtered rows (respecting global filters + Event, Customer & Profitability filters)
+  const ledgerRows = useMemo(() => {
+    const custQ = (ledgerCustomerSearch || '').trim().toLowerCase();
+    return filteredEvents
+      .map(e => ({
+        event: e,
+        financial: eventFinancialMap.get(e.id) || computeEventFinancialBreakdown(e, { labourAttendance, labourWorkers })
+      }))
+      .filter(({ event: e, financial: fin }) => {
+        if (ledgerEventFilter && e.id !== ledgerEventFilter) return false;
+        if (custQ) {
+          const haystack = `${e.id || ''} ${e.customer?.name || ''} ${e.customer?.phone || ''} ${e.eventType || ''}`.toLowerCase();
+          if (!haystack.includes(custQ)) return false;
+        }
+        if (ledgerProfitabilityFilter === 'HIGH_MARGIN' && fin.profitMargin < 20) return false;
+        if (ledgerProfitabilityFilter === 'LOW_MARGIN' && (fin.profitMargin < 0 || fin.profitMargin >= 20)) return false;
+        if (ledgerProfitabilityFilter === 'LOSS_MAKING' && fin.netProfit >= 0) return false;
+        if (ledgerProfitabilityFilter === 'INCOMPLETE' && !fin.isIncomplete) return false;
+        return true;
+      });
+  }, [filteredEvents, eventFinancialMap, ledgerEventFilter, ledgerCustomerSearch, ledgerProfitabilityFilter, labourAttendance, labourWorkers]);
+
   // === COMPREHENSIVE FINANCIAL AGGREGATION ===
   const financialTelemetry = useMemo(() => {
     let totalRevenue = 0;
@@ -123,38 +182,24 @@ const Reports = () => {
     const monthlyLedger = {};
 
     filteredEvents.forEach(e => {
-      const eGuests = e.subFunctions && e.subFunctions.length > 0
-        ? e.subFunctions.reduce((sum, sf) => sum + (parseInt(sf?.guestCount, 10) || 0), 0)
-        : (parseInt(e.guestCount, 10) || 0);
-      totalGuests += eGuests;
+      const fin = eventFinancialMap.get(e.id) || computeEventFinancialBreakdown(e, { labourAttendance, labourWorkers });
+      totalGuests += fin.guestCount;
+      totalRevenue += fin.revenue;
 
-      const pricePerPlate = e.billing?.pricePerPlate || 800;
-      const evSubtotal = eGuests * pricePerPlate;
-      const evRev = e.billing?.totalAmount || evSubtotal;
-      totalRevenue += evRev;
-
-      // Extract Costs
-      const manualCosts = (e.manualMaterials || []).reduce((sum, m) => sum + (Number(m.totalCost) || 0), 0);
-      const rmCost = manualCosts > 0 ? manualCosts : (Number(e.execution?.costs?.rawMaterialsCost) || 0);
-      const lbCost = Number(e.execution?.costs?.laborCost) || 0;
-      const trCost = Number(e.transport?.totalTransportCost) || Number(e.execution?.costs?.transportCost) || 0;
-      const vnCost = Number(e.execution?.costs?.venueRent) || 0;
-      const ovCost = Number(e.execution?.costs?.otherExpenses) || 0;
-
-      // Commission: use stored billing.commissionAmount or calculate from commissionRate
-      const commRate = Number(e.billing?.commissionRate) || 0;
-      const cmCost = e.execution?.costs?.commissionCost !== undefined
-        ? Number(e.execution.costs.commissionCost)
-        : (e.billing?.commissionAmount !== undefined ? Number(e.billing.commissionAmount) : parseFloat(((evRev * commRate) / 100).toFixed(2)));
+      const rmCost = fin.materialExpenses;
+      const lbCost = fin.labourExpenses;
+      const trCost = fin.transportCost;
+      const vnCost = fin.venueRent;
+      const ovCost = 0; // included in materialExpenses/other overhead without double-counting
+      const cmCost = fin.commissionPaid;
 
       totalRawMaterialsCost += rmCost;
       totalLaborCost += lbCost;
       totalTransportCost += trCost;
       totalVenueRent += vnCost;
       totalCommissionCost += cmCost;
-      totalOtherExpenses += ovCost;
 
-      const eventTotalExpense = rmCost + lbCost + trCost + vnCost + ovCost + cmCost;
+      const eventTotalExpense = fin.totalExpenses + trCost + vnCost + cmCost;
 
       // Track Vendor Spending from manualMaterials
       (e.manualMaterials || []).forEach(m => {
@@ -164,7 +209,7 @@ const Reports = () => {
           vendorSpendMap[vendorName] = {
             name: vendorName,
             category: m.supplier?.category || m.category || 'General',
-            contact: m.supplier?.contact || '',
+            contact: m.supplier?.contact || m.supplier?.phone || '',
             totalCost: 0,
             items: new Set()
           };
@@ -203,9 +248,9 @@ const Reports = () => {
               profit: 0
             };
           }
-          monthlyLedger[key].revenue += evRev;
-          monthlyLedger[key].expenses += eventTotalExpense;
-          monthlyLedger[key].profit += (evRev - eventTotalExpense);
+          monthlyLedger[key].revenue += fin.revenue;
+          monthlyLedger[key].expenses += fin.totalExpenses;
+          monthlyLedger[key].profit += fin.netProfit;
         }
       }
     });
@@ -269,7 +314,7 @@ const Reports = () => {
       largestSingleMaterial,
       monthlyTrendData
     };
-  }, [filteredEvents]);
+  }, [filteredEvents, eventFinancialMap, labourAttendance, labourWorkers]);
 
   // Export to CSV
   const handleExportCSV = () => {
@@ -281,7 +326,8 @@ const Reports = () => {
 
     // Summary
     rows.push(`Summary,Total Expected Revenue,Financials,-,${financialTelemetry.totalRevenue},100%`);
-    rows.push(`Summary,Total Operational Expenses,Financials,-,${financialTelemetry.totalExpenses},${financialTelemetry.expenseRatio}%`);
+    rows.push(`Summary,Material Expenses,Financials,-,${financialTelemetry.totalRawMaterialsCost},-`);
+    rows.push(`Summary,Labour Expenses,Financials,-,${financialTelemetry.totalLaborCost},-`);
     rows.push(`Summary,Net Operating Profit,Financials,-,${financialTelemetry.netProfit},${financialTelemetry.profitMargin}%`);
     rows.push(`Summary,Total Agency Commission,Expense,-,${financialTelemetry.totalCommissionCost},-`);
 
@@ -300,26 +346,11 @@ const Reports = () => {
       rows.push(`Material Consumption,"${m.name}",${m.category},${m.totalQty} ${m.unit},${m.totalCost},${m.percentage}%`);
     });
 
-    // Events Ledger
-    filteredEvents.forEach(e => {
-      const eGuests = e.subFunctions && e.subFunctions.length > 0
-        ? e.subFunctions.reduce((sum, sf) => sum + (parseInt(sf?.guestCount, 10) || 0), 0)
-        : (parseInt(e.guestCount, 10) || 0);
-      const pricePerPlate = e.billing?.pricePerPlate || 800;
-      const evRev = e.billing?.totalAmount || (eGuests * pricePerPlate);
-      const manualCosts = (e.manualMaterials || []).reduce((sum, m) => sum + (Number(m.totalCost) || 0), 0);
-      const rmCost = manualCosts > 0 ? manualCosts : (Number(e.execution?.costs?.rawMaterialsCost) || 0);
-      const lbCost = Number(e.execution?.costs?.laborCost) || 0;
-      const trCost = Number(e.transport?.totalTransportCost) || Number(e.execution?.costs?.transportCost) || 0;
-      const vnCost = Number(e.execution?.costs?.venueRent) || 0;
-      const ovCost = Number(e.execution?.costs?.otherExpenses) || 0;
-      const commRate = Number(e.billing?.commissionRate) || 0;
-      const cmCost = e.execution?.costs?.commissionCost !== undefined
-        ? Number(e.execution.costs.commissionCost)
-        : (e.billing?.commissionAmount !== undefined ? Number(e.billing.commissionAmount) : parseFloat(((evRev * commRate) / 100).toFixed(2)));
-      const evExp = rmCost + lbCost + trCost + vnCost + ovCost + cmCost;
-      const evProf = evRev - evExp;
-      rows.push(`Events Ledger,"${e.id} - ${e.customer?.name || 'Customer'}",${e.eventType || 'Event'},${e.date || '-'},Rev: ${evRev} | Exp: ${evExp} | Profit: ${evProf} | Comm: ${cmCost},-`);
+    // Events Ledger (Separated Material & Labour Expenses)
+    ledgerRows.forEach(({ event: e, financial: fin }) => {
+      rows.push(
+        `Events Ledger,"${e.id} - ${e.customer?.name || 'Customer'}",${e.eventType || 'Event'},${e.date || '-'} (${fin.guestCount} Pax),Rev: ${fin.revenue} | Material: ${fin.materialExpenses} | Labour: ${fin.labourExpenses} | Total Exp: ${fin.totalExpenses} | Comm: ${fin.commissionPaid} | Profit: ${fin.netProfit},${fin.profitMargin}%`
+      );
     });
 
     const csvContent = 'data:text/csv;charset=utf-8,' + [headers.join('\n'), ...rows].join('\n');
@@ -838,19 +869,90 @@ const Reports = () => {
 
           {/* Section 4: Event-Wise Profitability & Commission Ledger */}
           <div className="glass-card">
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1.25rem', flexWrap: 'wrap', gap: '0.5rem' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem', flexWrap: 'wrap', gap: '0.5rem' }}>
               <div>
                 <h3 style={{ fontSize: '1.15rem', margin: 0, display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
                   <FileText size={18} className="accent-text" />
                   <span>Event-Wise Cost & Profitability Ledger</span>
                 </h3>
                 <p style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', margin: '0.2rem 0 0' }}>
-                  Audit pro-forma expenses, commission deductions, and net margins for each booked event.
+                  Click Material Expenses or Labour Expenses on any event to inspect line-item database breakdowns.
                 </p>
               </div>
               <span className="badge badge-success" style={{ fontWeight: 700 }}>
-                {filteredEvents.length} Events Audited
+                {ledgerRows.length} Events Audited
               </span>
+            </div>
+
+            {/* Ledger Filters: Event, Customer Search & Profitability Tier */}
+            <div style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))',
+              gap: '0.65rem',
+              marginBottom: '1rem',
+              padding: '0.75rem',
+              borderRadius: '8px',
+              background: 'rgba(0,0,0,0.02)',
+              border: '1px solid var(--border-color)',
+              alignItems: 'center'
+            }}>
+              <div>
+                <SearchableSelect
+                  options={ledgerEventOptions}
+                  value={ledgerEventFilter}
+                  onChange={val => setLedgerEventFilter(val || '')}
+                  placeholder="Filter by Event ID..."
+                  searchPlaceholder="Search Event ID or Client..."
+                />
+              </div>
+              <div style={{ position: 'relative' }}>
+                <Search size={14} style={{ position: 'absolute', left: '0.65rem', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-secondary)' }} />
+                <input
+                  type="text"
+                  className="form-input"
+                  placeholder="Search Customer or Occasion..."
+                  value={ledgerCustomerSearch}
+                  onChange={e => setLedgerCustomerSearch(e.target.value)}
+                  style={{ paddingLeft: '2rem', paddingRight: ledgerCustomerSearch ? '1.8rem' : '0.6rem', fontSize: '0.82rem', minHeight: '36px' }}
+                />
+                {ledgerCustomerSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setLedgerCustomerSearch('')}
+                    style={{ position: 'absolute', right: '8px', top: '50%', transform: 'translateY(-50%)', background: 'none', border: 'none', cursor: 'pointer', color: 'var(--text-secondary)', display: 'flex' }}
+                  >
+                    <X size={13} />
+                  </button>
+                )}
+              </div>
+              <div style={{ display: 'flex', gap: '0.45rem', alignItems: 'center' }}>
+                <select
+                  className="form-input"
+                  value={ledgerProfitabilityFilter}
+                  onChange={e => setLedgerProfitabilityFilter(e.target.value)}
+                  style={{ fontSize: '0.82rem', minHeight: '36px', flex: 1 }}
+                >
+                  <option value="ALL">All Profitability Tiers</option>
+                  <option value="HIGH_MARGIN">High Margin (&gt;= 20%)</option>
+                  <option value="LOW_MARGIN">Modest Margin (0% – 20%)</option>
+                  <option value="LOSS_MAKING">Loss Making (&lt; 0%)</option>
+                  <option value="INCOMPLETE">Incomplete Expense Data</option>
+                </select>
+                {(ledgerEventFilter || ledgerCustomerSearch || ledgerProfitabilityFilter !== 'ALL') && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-small"
+                    onClick={() => {
+                      setLedgerEventFilter('');
+                      setLedgerCustomerSearch('');
+                      setLedgerProfitabilityFilter('ALL');
+                    }}
+                    style={{ fontSize: '0.75rem', padding: '0.35rem 0.6rem', whiteSpace: 'nowrap' }}
+                  >
+                    Reset
+                  </button>
+                )}
+              </div>
             </div>
 
             <div className="table-container">
@@ -859,8 +961,10 @@ const Reports = () => {
                   <tr>
                     <th>Event ID & Customer</th>
                     <th>Date & Occasion</th>
-                    <th>Guests</th>
+                    <th>Guests (Pax)</th>
                     <th>Revenue</th>
+                    <th>Material Expenses</th>
+                    <th>Labour Expenses</th>
                     <th>Total Expenses</th>
                     <th>Commission Paid</th>
                     <th>Net Profit</th>
@@ -868,30 +972,8 @@ const Reports = () => {
                   </tr>
                 </thead>
                 <tbody>
-                  {filteredEvents.map(e => {
-                    const eGuests = e.subFunctions && e.subFunctions.length > 0
-                      ? e.subFunctions.reduce((sum, sf) => sum + (parseInt(sf?.guestCount, 10) || 0), 0)
-                      : (parseInt(e.guestCount, 10) || 0);
-
-                    const pricePerPlate = e.billing?.pricePerPlate || 800;
-                    const evRev = e.billing?.totalAmount || (eGuests * pricePerPlate);
-
-                    const manualCosts = (e.manualMaterials || []).reduce((sum, m) => sum + (Number(m.totalCost) || 0), 0);
-                    const rmCost = manualCosts > 0 ? manualCosts : (Number(e.execution?.costs?.rawMaterialsCost) || 0);
-                    const lbCost = Number(e.execution?.costs?.laborCost) || 0;
-                    const trCost = Number(e.transport?.totalTransportCost) || Number(e.execution?.costs?.transportCost) || 0;
-                    const vnCost = Number(e.execution?.costs?.venueRent) || 0;
-                    const ovCost = Number(e.execution?.costs?.otherExpenses) || 0;
-
-                    const commRate = Number(e.billing?.commissionRate) || 0;
-                    const cmCost = e.execution?.costs?.commissionCost !== undefined
-                      ? Number(e.execution.costs.commissionCost)
-                      : (e.billing?.commissionAmount !== undefined ? Number(e.billing.commissionAmount) : parseFloat(((evRev * commRate) / 100).toFixed(2)));
-
-                    const evExpenses = rmCost + lbCost + trCost + vnCost + ovCost + cmCost;
-                    const evProfit = evRev - evExpenses;
-                    const evMargin = evRev > 0 ? ((evProfit / evRev) * 100).toFixed(1) : '0.0';
-
+                  {ledgerRows.map(({ event: e, financial: fin }) => {
+                    const evMarginStr = fin.revenue > 0 ? fin.profitMargin.toFixed(1) : '0.0';
                     return (
                       <tr key={e.id}>
                         <td>
@@ -902,39 +984,119 @@ const Reports = () => {
                           <div style={{ fontWeight: 600 }}>{e.date || '—'}</div>
                           <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)' }}>{e.eventType || 'Catering'}</div>
                         </td>
-                        <td style={{ fontWeight: 600 }}>{eGuests} Pax</td>
-                        <td style={{ fontWeight: 700, color: 'var(--color-success)' }}>{formatCurrency(evRev)}</td>
-                        <td style={{ fontWeight: 700, color: 'var(--color-danger)' }}>{formatCurrency(evExpenses)}</td>
+                        <td style={{ fontWeight: 600 }}>{fin.guestCount} Pax</td>
+                        <td style={{ fontWeight: 700, color: 'var(--color-success)' }}>{formatCurrency(fin.revenue)}</td>
                         <td>
-                          {cmCost > 0 ? (
+                          <button
+                            type="button"
+                            onClick={() => setExpenseDrilldown({ type: 'material', event: e, financial: fin })}
+                            style={{
+                              background: fin.hasMaterialData ? 'rgba(210, 172, 103, 0.14)' : 'rgba(245, 158, 11, 0.12)',
+                              border: `1px solid ${fin.hasMaterialData ? 'rgba(180, 140, 70, 0.45)' : 'rgba(245, 158, 11, 0.4)'}`,
+                              borderRadius: '6px',
+                              padding: '0.28rem 0.55rem',
+                              cursor: 'pointer',
+                              textAlign: 'left',
+                              display: 'inline-flex',
+                              flexDirection: 'column',
+                              gap: '0.1rem'
+                            }}
+                            title="Click to view Material Expense Breakdown"
+                          >
+                            <span style={{ fontWeight: 700, fontSize: '0.84rem', color: fin.hasMaterialData ? '#92400e' : '#b45309', display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
+                              {fin.hasMaterialData ? formatCurrency(fin.materialExpenses) : 'Not Recorded'}
+                              <Eye size={12} />
+                            </span>
+                            <span style={{ fontSize: '0.67rem', color: 'var(--text-secondary)' }}>
+                              {fin.materialBreakdown.length > 0 ? `${fin.materialBreakdown.length} item(s)` : 'Missing data'}
+                            </span>
+                          </button>
+                        </td>
+                        <td>
+                          <button
+                            type="button"
+                            onClick={() => setExpenseDrilldown({ type: 'labour', event: e, financial: fin })}
+                            style={{
+                              background: fin.hasLabourData ? 'rgba(59, 130, 246, 0.1)' : 'rgba(245, 158, 11, 0.12)',
+                              border: `1px solid ${fin.hasLabourData ? 'rgba(59, 130, 246, 0.35)' : 'rgba(245, 158, 11, 0.4)'}`,
+                              borderRadius: '6px',
+                              padding: '0.28rem 0.55rem',
+                              cursor: 'pointer',
+                              textAlign: 'left',
+                              display: 'inline-flex',
+                              flexDirection: 'column',
+                              gap: '0.1rem'
+                            }}
+                            title="Click to view Labour Expense Breakdown"
+                          >
+                            <span style={{ fontWeight: 700, fontSize: '0.84rem', color: fin.hasLabourData ? '#1d4ed8' : '#b45309', display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
+                              {fin.hasLabourData ? formatCurrency(fin.labourExpenses) : 'Not Recorded'}
+                              <Eye size={12} />
+                            </span>
+                            <span style={{ fontSize: '0.67rem', color: 'var(--text-secondary)' }}>
+                              {fin.labourBreakdown.length > 0 ? `${fin.labourBreakdown.length} shift(s)` : 'Missing data'}
+                            </span>
+                          </button>
+                        </td>
+                        <td style={{ fontWeight: 700, color: 'var(--color-danger)' }}>
+                          <div>{formatCurrency(fin.totalExpenses)}</div>
+                          {fin.isIncomplete && (
+                            <span style={{ fontSize: '0.66rem', color: '#b45309', fontWeight: 600 }}>Partial Data</span>
+                          )}
+                        </td>
+                        <td>
+                          {fin.commissionPaid > 0 ? (
                             <span style={{ fontWeight: 600, color: 'var(--color-primary)' }}>
-                              {formatCurrency(cmCost)} ({commRate}%)
+                              {formatCurrency(fin.commissionPaid)} ({fin.commissionRate}%)
                             </span>
                           ) : (
                             <span style={{ color: 'var(--text-muted)' }}>—</span>
                           )}
                         </td>
-                        <td style={{ fontWeight: 800, color: evProfit >= 0 ? 'var(--color-success)' : 'var(--color-danger)' }}>
-                          {formatCurrency(evProfit)}
+                        <td style={{ fontWeight: 800, color: fin.netProfit >= 0 ? 'var(--color-success)' : 'var(--color-danger)' }}>
+                          {formatCurrency(fin.netProfit)}
                         </td>
                         <td>
                           <span
-                            className={`badge ${Number(evMargin) >= 20 ? 'badge-success' : Number(evMargin) >= 10 ? 'badge-warning' : 'badge-danger'}`}
+                            className={`badge ${fin.revenue === 0 ? 'badge-info' : fin.profitMargin >= 20 ? 'badge-success' : fin.profitMargin >= 10 ? 'badge-warning' : 'badge-danger'}`}
                             style={{ fontWeight: 700 }}
                           >
-                            {evMargin}%
+                            {fin.revenue > 0 ? `${evMarginStr}%` : 'N/A'}
                           </span>
                         </td>
                       </tr>
                     );
                   })}
-                  {filteredEvents.length === 0 && (
+                  {ledgerRows.length === 0 && (
                     <tr>
-                      <td colSpan="8" style={{ textAlign: 'center', padding: '2rem', color: 'var(--text-secondary)' }}>
+                      <td colSpan="10" style={{ textAlign: 'center', padding: '2rem', color: 'var(--text-secondary)' }}>
                         No events match current filter criteria.
                       </td>
                     </tr>
                   )}
+                  {ledgerRows.length > 0 && (() => {
+                    const totPax = ledgerRows.reduce((s, r) => s + r.financial.guestCount, 0);
+                    const totRev = ledgerRows.reduce((s, r) => s + r.financial.revenue, 0);
+                    const totMat = ledgerRows.reduce((s, r) => s + r.financial.materialExpenses, 0);
+                    const totLab = ledgerRows.reduce((s, r) => s + r.financial.labourExpenses, 0);
+                    const totExp = ledgerRows.reduce((s, r) => s + r.financial.totalExpenses, 0);
+                    const totComm = ledgerRows.reduce((s, r) => s + r.financial.commissionPaid, 0);
+                    const totProf = ledgerRows.reduce((s, r) => s + r.financial.netProfit, 0);
+                    const totMargin = totRev > 0 ? ((totProf / totRev) * 100).toFixed(1) : '0.0';
+                    return (
+                      <tr style={{ background: 'rgba(156, 21, 25, 0.05)', fontWeight: 800 }}>
+                        <td colSpan="2">LEDGER TOTAL ({ledgerRows.length} Events)</td>
+                        <td>{totPax.toLocaleString('en-IN')} Pax</td>
+                        <td style={{ color: 'var(--color-success)' }}>{formatCurrency(totRev)}</td>
+                        <td style={{ color: '#92400e' }}>{formatCurrency(totMat)}</td>
+                        <td style={{ color: '#1d4ed8' }}>{formatCurrency(totLab)}</td>
+                        <td style={{ color: 'var(--color-danger)' }}>{formatCurrency(totExp)}</td>
+                        <td style={{ color: 'var(--color-primary)' }}>{formatCurrency(totComm)}</td>
+                        <td style={{ color: totProf >= 0 ? 'var(--color-success)' : 'var(--color-danger)' }}>{formatCurrency(totProf)}</td>
+                        <td><span className="badge badge-info">{totMargin}%</span></td>
+                      </tr>
+                    );
+                  })()}
                 </tbody>
               </table>
             </div>
@@ -1020,6 +1182,167 @@ const Reports = () => {
           </div>
         </div>
       )}
+
+      {/* MODAL: EXPENSE DRILL-DOWN (MATERIAL & LABOUR BREAKDOWNS) */}
+      {expenseDrilldown && (() => {
+        const { type, event: ev, financial: fin } = expenseDrilldown;
+        const isMaterial = type === 'material';
+        const items = isMaterial ? fin.materialBreakdown : fin.labourBreakdown;
+        const hasData = isMaterial ? fin.hasMaterialData : fin.hasLabourData;
+
+        return (
+          <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, backgroundColor: 'rgba(0,0,0,0.65)', zIndex: 1300, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '1rem' }}>
+            <div className="glass-card" style={{ maxWidth: '960px', width: '100%', maxHeight: '90vh', display: 'flex', flexDirection: 'column', overflow: 'hidden', background: 'var(--bg-card)' }}>
+              {/* Header */}
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', borderBottom: '1px solid var(--border-color)', paddingBottom: '0.85rem', marginBottom: '0.9rem' }}>
+                <div>
+                  <h2 style={{ fontSize: '1.2rem', margin: 0, display: 'flex', alignItems: 'center', gap: '0.5rem', color: isMaterial ? '#92400e' : '#1d4ed8' }}>
+                    {isMaterial ? <ShoppingBag size={20} /> : <UserCheck size={20} />}
+                    <span>
+                      {isMaterial ? 'Material Expense Breakdown' : 'Labour Expense Breakdown'} — {ev.id}
+                    </span>
+                  </h2>
+                  <p style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', margin: '0.25rem 0 0' }}>
+                    Customer: <strong>{ev.customer?.name || 'Client'}</strong> | Event Date: <strong>{ev.date || '—'}</strong> | Total: <strong>{hasData ? formatCurrency(isMaterial ? fin.materialExpenses : fin.labourExpenses) : 'Not Recorded'}</strong>
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setExpenseDrilldown(null)}
+                  style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'var(--text-secondary)', padding: '0.2rem' }}
+                  title="Close"
+                >
+                  <X size={20} />
+                </button>
+              </div>
+
+              {/* Missing / Incomplete Warning */}
+              {!hasData && (
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem', padding: '0.75rem 1rem', borderRadius: '8px', background: '#fffbeb', border: '1px solid #fde68a', color: '#92400e', fontSize: '0.82rem', marginBottom: '0.85rem', fontWeight: 600 }}>
+                  <AlertTriangle size={16} />
+                  <span>
+                    {isMaterial
+                      ? 'No material allocations or ingredient purchase records exist yet for this event. Displayed total does not reflect confirmed zero spend.'
+                      : 'No worker allocations or attendance wage logs exist yet for this event. Displayed total does not reflect confirmed zero spend.'}
+                  </span>
+                </div>
+              )}
+
+              {/* Toggle Between Material & Labour right inside modal */}
+              <div className="tabs-header" style={{ marginBottom: '0.75rem', flexShrink: 0 }}>
+                <button
+                  type="button"
+                  className={`tab-btn ${isMaterial ? 'active' : ''}`}
+                  onClick={() => setExpenseDrilldown({ type: 'material', event: ev, financial: fin })}
+                >
+                  Material Breakdown ({fin.materialBreakdown.length}) — {formatCurrency(fin.materialExpenses)}
+                </button>
+                <button
+                  type="button"
+                  className={`tab-btn ${!isMaterial ? 'active' : ''}`}
+                  onClick={() => setExpenseDrilldown({ type: 'labour', event: ev, financial: fin })}
+                >
+                  Labour Breakdown ({fin.labourBreakdown.length}) — {formatCurrency(fin.labourExpenses)}
+                </button>
+              </div>
+
+              {/* Table */}
+              <div style={{ flex: 1, overflowY: 'auto' }}>
+                {isMaterial ? (
+                  <table className="custom-table" style={{ fontSize: '0.82rem' }}>
+                    <thead>
+                      <tr>
+                        <th>Material Name</th>
+                        <th>Category</th>
+                        <th>Supplier Name</th>
+                        <th>Quantity</th>
+                        <th>Unit Cost</th>
+                        <th>Total Cost</th>
+                        <th>Purchase Date</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {items.map((item, idx) => (
+                        <tr key={item.id || idx}>
+                          <td style={{ fontWeight: 700 }}>{item.materialName}</td>
+                          <td><span className="badge badge-info" style={{ fontSize: '0.68rem' }}>{item.category}</span></td>
+                          <td>{item.supplierName}</td>
+                          <td style={{ fontWeight: 600, color: 'var(--color-primary)' }}>{item.quantity} {item.unit}</td>
+                          <td>{formatCurrency(item.unitCost)}</td>
+                          <td style={{ fontWeight: 700 }}>{formatCurrency(item.totalCost)}</td>
+                          <td>{item.purchaseDate || '—'}</td>
+                        </tr>
+                      ))}
+                      {items.length === 0 && (
+                        <tr>
+                          <td colSpan="7" style={{ textAlign: 'center', padding: '2rem', color: 'var(--text-secondary)' }}>
+                            No material expense items recorded for this event.
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                ) : (
+                  <table className="custom-table" style={{ fontSize: '0.82rem' }}>
+                    <thead>
+                      <tr>
+                        <th>Worker Name</th>
+                        <th>Category</th>
+                        <th>Assigned Shift</th>
+                        <th>Attendance</th>
+                        <th>Wage Rate</th>
+                        <th>Total Wages</th>
+                        <th>Advance Payments</th>
+                        <th>Final Payable</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {items.map((item, idx) => (
+                        <tr key={item.id || idx}>
+                          <td style={{ fontWeight: 700 }}>{item.workerName}</td>
+                          <td><span className="badge badge-purple" style={{ fontSize: '0.68rem' }}>{item.category}</span></td>
+                          <td style={{ fontSize: '0.76rem' }}>{item.assignedShift}</td>
+                          <td>
+                            <span className={`badge ${
+                              item.attendance === 'Present' ? 'badge-success' :
+                              item.attendance === 'Overtime' ? 'badge-purple' :
+                              item.attendance === 'Half-Day' ? 'badge-warning' : 'badge-info'
+                            }`} style={{ fontSize: '0.68rem' }}>
+                              {item.attendance}
+                            </span>
+                          </td>
+                          <td>{formatCurrency(item.wageRate)}</td>
+                          <td style={{ fontWeight: 700 }}>{formatCurrency(item.totalWages)}</td>
+                          <td style={{ color: item.advancePaid > 0 ? '#b45309' : 'var(--text-muted)' }}>
+                            {item.advancePaid > 0 ? formatCurrency(item.advancePaid) : '—'}
+                          </td>
+                          <td style={{ fontWeight: 700, color: '#1d4ed8' }}>{formatCurrency(item.finalPayable)}</td>
+                        </tr>
+                      ))}
+                      {items.length === 0 && (
+                        <tr>
+                          <td colSpan="8" style={{ textAlign: 'center', padding: '2rem', color: 'var(--text-secondary)' }}>
+                            No labour shift allocations or attendance wages recorded for this event.
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '0.85rem', borderTop: '1px solid var(--border-color)', paddingTop: '0.75rem', flexShrink: 0 }}>
+                <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
+                  Event Profit Summary: Revenue <strong>{formatCurrency(fin.revenue)}</strong> − Material <strong>{formatCurrency(fin.materialExpenses)}</strong> − Labour <strong>{formatCurrency(fin.labourExpenses)}</strong> − Comm <strong>{formatCurrency(fin.commissionPaid)}</strong> = <strong style={{ color: fin.netProfit >= 0 ? 'var(--color-success)' : 'var(--color-danger)' }}>{formatCurrency(fin.netProfit)}</strong>
+                </div>
+                <button type="button" className="btn btn-secondary" onClick={() => setExpenseDrilldown(null)}>
+                  Close
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 };

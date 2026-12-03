@@ -555,7 +555,136 @@ export const sortMenuDishes = (dishes = [], options = {}) => {
 export const getOrderedMenuSections = (dishes = [], options = {}) => {
   const categoryOrder = options.categoryOrder || options.customCategoryOrder || [];
   const dishOrder = options.dishOrder || options.customDishOrder || [];
-  const sortedDishes = sortMenuDishes(dishes, {
+  const menuHierarchy = Array.isArray(options.menuHierarchy) ? options.menuHierarchy : [];
+
+  // Deduplicate incoming dishes cleanly by ID while preserving order
+  const uniqueDishes = [];
+  const inputSeenIds = new Set();
+  const dishById = new Map();
+  (Array.isArray(dishes) ? dishes : []).forEach(dish => {
+    if (!dish) return;
+    const id = String(dish.id || dish._id || '');
+    if (id) {
+      if (inputSeenIds.has(id)) return;
+      inputSeenIds.add(id);
+      dishById.set(id, dish);
+    }
+    uniqueDishes.push(dish);
+  });
+
+  // 1. If a saved explicit 3-level hierarchy exists, follow it strictly
+  if (menuHierarchy.length > 0 && uniqueDishes.length > 0) {
+    const usedIds = new Set();
+    const sections = [];
+
+    menuHierarchy.forEach((catNode, catIdx) => {
+      if (!catNode || !catNode.category) return;
+      const rawCat = String(catNode.category).trim();
+      const upperCat = rawCat.toUpperCase();
+      const subGroups = [];
+      const subcategories = [];
+      const catItems = [];
+
+      const nodeSubs = Array.isArray(catNode.subcategories) ? catNode.subcategories : [];
+      nodeSubs.forEach(subNode => {
+        if (!subNode) return;
+        const subTitle = String(subNode.title || subNode.subCategory || 'General Items').trim();
+        const subDishes = [];
+        (subNode.dishIds || []).forEach(rawId => {
+          const idStr = String(rawId || '');
+          if (!idStr || usedIds.has(idStr)) return;
+          const matched = dishById.get(idStr);
+          if (matched) {
+            usedIds.add(idStr);
+            subDishes.push(matched);
+            catItems.push(matched);
+          }
+        });
+        if (subDishes.length > 0) {
+          const subObj = { title: subTitle, subCategory: subTitle, items: subDishes };
+          subGroups.push(subObj);
+          subcategories.push(subObj);
+        }
+      });
+
+      // Also resolve any flat dishIds attached directly at category node level
+      if (Array.isArray(catNode.dishIds) && catNode.dishIds.length > 0) {
+        catNode.dishIds.forEach(rawId => {
+          const idStr = String(rawId || '');
+          if (!idStr || usedIds.has(idStr)) return;
+          const matched = dishById.get(idStr);
+          if (!matched) return;
+          usedIds.add(idStr);
+          catItems.push(matched);
+          const subTitle = (matched.subCategory || matched.cuisine || 'General Items').trim();
+          let targetSub = subGroups.find(s => s.title.toLowerCase() === subTitle.toLowerCase());
+          if (!targetSub) {
+            targetSub = { title: subTitle, subCategory: subTitle, items: [] };
+            subGroups.push(targetSub);
+            subcategories.push(targetSub);
+          }
+          targetSub.items.push(matched);
+        });
+      }
+
+      if (catItems.length > 0) {
+        sections.push({
+          category: upperCat,
+          rawCategory: rawCat,
+          hierarchyRank: catIdx + 1,
+          items: catItems,
+          subGroups,
+          subcategories
+        });
+      }
+    });
+
+    // Append any newly added dishes not yet present in saved menuHierarchy
+    const remainingDishes = uniqueDishes.filter(d => {
+      const id = String(d.id || d._id || '');
+      return !id || !usedIds.has(id);
+    });
+
+    if (remainingDishes.length > 0) {
+      const sortedRemaining = sortMenuDishes(remainingDishes, { categoryOrder, dishOrder });
+      sortedRemaining.forEach(dish => {
+        const rawCat = (dish.category || 'Special Items').trim();
+        const upperCat = rawCat.toUpperCase();
+        const subTitle = (dish.subCategory || dish.cuisine || 'General Items').trim();
+
+        let targetSection = sections.find(s => s.category === upperCat);
+        if (!targetSection) {
+          targetSection = {
+            category: upperCat,
+            rawCategory: rawCat,
+            hierarchyRank: sections.length + 1,
+            items: [],
+            subGroups: [],
+            subcategories: []
+          };
+          sections.push(targetSection);
+        }
+        targetSection.items.push(dish);
+        let targetSub = targetSection.subGroups.find(sg => sg.title.toLowerCase() === subTitle.toLowerCase());
+        if (!targetSub) {
+          targetSub = { title: subTitle, subCategory: subTitle, items: [] };
+          targetSection.subGroups.push(targetSub);
+          targetSection.subcategories.push(targetSub);
+        }
+        targetSub.items.push(dish);
+      });
+    }
+
+    const orderedDishes = sections.flatMap(s => s.items);
+    return {
+      sections,
+      orderedCategories: sections.map(s => s.category),
+      orderedDishes
+    };
+  }
+
+  // 2. Fallback to standard/categoryOrder/dishOrder sorting
+  const sortedDishes = sortMenuDishes(uniqueDishes, {
     categoryOrder,
     dishOrder,
     preserveManualOrder: options.preserveManualOrder

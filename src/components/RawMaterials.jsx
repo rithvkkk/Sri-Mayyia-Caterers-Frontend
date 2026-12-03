@@ -1,7 +1,8 @@
-import React, { useContext, useState, useEffect } from 'react';
+import React, { useContext, useState, useEffect, useMemo } from 'react';
 import { AppContext } from '../context/AppContext';
 import { calculatePdfReport, generateSupplierPO, downloadPdfBlob, printPdfBlob } from '../utils/pdfGenerator';
-import { ShoppingBag, Truck, Check, Share2, ShieldAlert, FileText, Download, Eye, X, Plus, Trash2, Save, Printer } from 'lucide-react';
+import SearchableSelect from './Shared/SearchableSelect';
+import { ShoppingBag, Truck, Check, Share2, ShieldAlert, FileText, Download, Eye, X, Plus, Trash2, Save, Printer, Store } from 'lucide-react';
 
 const RawMaterials = () => {
   const {
@@ -11,7 +12,8 @@ const RawMaterials = () => {
     rawMaterials,
     suppliers,
     updateEvent,
-    refreshEventTotals
+    refreshEventTotals,
+    formatCurrency
   } = useContext(AppContext);
 
   const [selectedEventId, setSelectedEventId] = useState(events[0]?.id || '');
@@ -34,6 +36,39 @@ const RawMaterials = () => {
     supplierId: ''
   });
   const [saving, setSaving] = useState(false);
+
+  const searchableSupplierOptions = useMemo(() => {
+    return (suppliers || [])
+      .filter(s => (s.status ? s.status !== 'Inactive' : s.active !== false))
+      .map(s => {
+        const sId = String(s.id || s._id || '');
+        const linkedCount = (rawMaterials || []).filter(rm =>
+          Array.isArray(rm.suppliers) && rm.suppliers.some(sp => String(sp.supplierId) === sId)
+        ).length;
+        return {
+          value: sId,
+          label: s.name || 'Unnamed Supplier',
+          sublabel: `${s.category || 'General'}${s.phone || s.contact ? ` • ${s.phone || s.contact}` : ''}`,
+          badge: linkedCount > 0 ? `${linkedCount} items` : (s.category || 'Vendor'),
+          keywords: `${s.name} ${s.category || ''} ${s.subCategory || ''} ${s.phone || s.contact || ''}`,
+          raw: s
+        };
+      });
+  }, [suppliers, rawMaterials]);
+
+  const searchableMaterialOptions = useMemo(() => {
+    return (rawMaterials || []).map(rm => {
+      const mId = String(rm.id || rm._id || '');
+      return {
+        value: mId,
+        label: rm.name || 'Material',
+        sublabel: `${rm.category || 'General'} • ₹${Number(rm.costPerUnit || 0).toLocaleString('en-IN')}/${rm.unit || 'kg'}`,
+        badge: rm.category || 'Material',
+        keywords: `${rm.name} ${rm.category || ''}`,
+        raw: rm
+      };
+    });
+  }, [rawMaterials]);
 
   const currentEvent = events.find(e => e.id === selectedEventId);
   const roleLower = (currentRole || 'admin').toLowerCase();
@@ -104,16 +139,21 @@ const RawMaterials = () => {
     const totalCost = Math.round(qty * unitPrice * 100) / 100;
 
     const manualMat = {
+      rawMaterialId: String(rm.id || rm._id),
       name: rm.name,
       category: rm.category,
       requiredQty: qty,
       unit: supPricing?.unit || rm.unit || 'kg',
       costPerUnit: unitPrice,
       totalCost,
+      purchaseDate: currentEvent?.date || new Date().toISOString().split('T')[0],
+      paymentStatus: 'Pending',
+      paidAmount: 0,
       supplier: {
         _id: String(sup.id || sup._id),
         name: sup.name,
         contact: sup.phone || sup.contact || '',
+        phone: sup.phone || sup.contact || '',
         category: sup.category
       }
     };
@@ -342,73 +382,100 @@ const RawMaterials = () => {
                       </td>
                     </tr>
                   )}
-                  {isOps && (
-                    <tr style={{ background: 'rgba(255, 255, 255, 0.65)' }}>
-                      <td colSpan="2">
-                        <select 
-                          className="form-input" 
-                          style={{ padding: '0.3rem', fontSize: '0.8rem' }}
-                          value={newMaterial.rawMaterialId} 
-                          onChange={e => setNewMaterial({...newMaterial, rawMaterialId: e.target.value})}
-                        >
-                          <option value="">-- Select Material --</option>
-                          {rawMaterials.map(rm => {
-                            const mId = rm.id || rm._id;
-                            return (
-                              <option key={mId} value={mId}>{rm.name} ({rm.category})</option>
-                            );
-                          })}
-                        </select>
-                      </td>
-                      <td colSpan="2">
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.25rem' }}>
-                          <input 
-                            type="number" 
-                            className="form-input" 
-                            placeholder="Qty" 
-                            min="0.01"
-                            step="any"
-                            style={{ padding: '0.3rem', fontSize: '0.8rem', width: '60px' }}
-                            value={newMaterial.requiredQty} 
-                            onChange={e => setNewMaterial({...newMaterial, requiredQty: e.target.value})}
-                          />
-                          <span style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
-                            {newMaterial.rawMaterialId ? rawMaterials.find(r => String(r.id || r._id) === String(newMaterial.rawMaterialId))?.unit : ''}
-                          </span>
-                        </div>
-                      </td>
-                      <td colSpan="2">
-                        <select 
-                          className="form-input" 
-                          style={{ padding: '0.3rem', fontSize: '0.8rem' }}
-                          value={newMaterial.supplierId} 
-                          onChange={e => setNewMaterial({...newMaterial, supplierId: e.target.value})}
-                        >
-                          <option value="">-- Assign Supplier --</option>
-                          {suppliers.map(s => {
-                            const sId = s.id || s._id;
-                            return (
-                              <option key={sId} value={sId}>{s.name} ({s.category})</option>
-                            );
-                          })}
-                        </select>
-                      </td>
-                      <td>
-                        <button 
-                          type="button"
-                          className="btn btn-primary btn-small" 
-                          style={{ padding: '0.3rem' }} 
-                          onClick={handleAddMaterial}
-                          title="Add Requirement"
-                        >
-                          <Plus size={14} />
-                        </button>
-                      </td>
-                    </tr>
-                  )}
                 </tbody>
               </table>
             </div>
+
+            {isOps && (
+              <div style={{
+                marginTop: '1rem',
+                padding: '0.9rem 1rem',
+                borderRadius: '10px',
+                background: 'rgba(253, 248, 237, 0.7)',
+                border: '1px solid rgba(210, 180, 130, 0.5)'
+              }}>
+                <div style={{ fontSize: '0.82rem', fontWeight: 700, color: 'var(--color-primary)', marginBottom: '0.6rem', display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
+                  <Plus size={14} /> Allocate Material & Search Registered Supplier
+                </div>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))', gap: '0.6rem', alignItems: 'end' }}>
+                  <div>
+                    <label style={{ display: 'block', fontSize: '0.72rem', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '0.2rem' }}>Material</label>
+                    <SearchableSelect
+                      options={searchableMaterialOptions}
+                      value={newMaterial.rawMaterialId}
+                      onChange={val => setNewMaterial(prev => ({ ...prev, rawMaterialId: val }))}
+                      placeholder="-- Search Material --"
+                      searchPlaceholder="Search material or category..."
+                    />
+                  </div>
+                  <div>
+                    <label style={{ display: 'block', fontSize: '0.72rem', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '0.2rem' }}>
+                      Qty {newMaterial.rawMaterialId ? `(${rawMaterials.find(r => String(r.id || r._id) === String(newMaterial.rawMaterialId))?.unit || 'kg'})` : ''}
+                    </label>
+                    <input
+                      type="number"
+                      className="form-input"
+                      placeholder="Qty"
+                      min="0.01"
+                      step="any"
+                      style={{ padding: '0.45rem 0.6rem', fontSize: '0.85rem', width: '100%' }}
+                      value={newMaterial.requiredQty}
+                      onChange={e => setNewMaterial({ ...newMaterial, requiredQty: e.target.value })}
+                    />
+                  </div>
+                  <div>
+                    <label style={{ display: 'block', fontSize: '0.72rem', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '0.2rem' }}>Registered Supplier</label>
+                    <SearchableSelect
+                      options={searchableSupplierOptions}
+                      value={newMaterial.supplierId}
+                      onChange={val => setNewMaterial(prev => ({ ...prev, supplierId: val }))}
+                      placeholder="-- Search Supplier by Name --"
+                      searchPlaceholder="Search vendor name, category, phone..."
+                    />
+                  </div>
+                  <div>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      style={{ width: '100%', padding: '0.48rem 0.85rem', fontSize: '0.84rem', fontWeight: 700, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '0.35rem' }}
+                      onClick={handleAddMaterial}
+                    >
+                      <Plus size={14} /> Allocate
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {newMaterial.supplierId && (() => {
+              const supObj = suppliers.find(s => String(s.id || s._id) === String(newMaterial.supplierId));
+              if (!supObj) return null;
+              const supMats = (rawMaterials || []).filter(rm =>
+                Array.isArray(rm.suppliers) && rm.suppliers.some(sp => String(sp.supplierId) === String(newMaterial.supplierId))
+              );
+              return (
+                <div style={{ marginTop: '0.85rem', padding: '0.75rem 0.9rem', borderRadius: '8px', background: '#f8fafc', border: '1px solid #cbd5e1' }}>
+                  <div style={{ fontSize: '0.82rem', fontWeight: 700, color: 'var(--color-primary)', marginBottom: '0.35rem', display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
+                    <Store size={14} />
+                    <span>Items Supplied by {supObj.name} ({supMats.length} in catalog)</span>
+                  </div>
+                  {supMats.length > 0 ? (
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.35rem' }}>
+                      {supMats.slice(0, 8).map(m => {
+                        const sp = m.suppliers.find(x => String(x.supplierId) === String(newMaterial.supplierId));
+                        return (
+                          <span key={m.id || m._id} style={{ fontSize: '0.72rem', background: '#fff', border: '1px solid #e2e8f0', borderRadius: '5px', padding: '0.2rem 0.45rem' }}>
+                            <strong>{m.name}</strong> • ₹{sp?.price ?? m.costPerUnit}/{sp?.unit || m.unit}
+                          </span>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <span style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>No pre-linked catalog materials for this supplier.</span>
+                  )}
+                </div>
+              );
+            })()}
           </div>
 
           {/* Right Column: Suppliers PO & Summary Details */}

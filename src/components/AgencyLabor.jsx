@@ -1,6 +1,7 @@
 import React, { useContext, useState } from 'react';
 import { AppContext } from '../context/AppContext';
 import { generateEventLaborRosterPdf, downloadPdfBlob } from '../utils/pdfGenerator';
+import SearchableSelect from './Shared/SearchableSelect';
 import {
   Users,
   UserCheck,
@@ -763,6 +764,23 @@ const AgencyLabor = () => {
   }, [selectedWorkerIds, labourWorkers, rosterShiftCount, rosterCustomRate, rosterRoleOverride, laborRates]);
 
   const totalSelectedRosterWage = selectedRosterWorkers.reduce((sum, item) => sum + item.wage, 0);
+
+  const searchableEventOptions = React.useMemo(() => {
+    return (events || []).map(ev => {
+      const custName = ev.customer?.name || 'Client';
+      const occasion = ev.eventType || 'Catering Event';
+      const evDate = ev.date || 'Date TBD';
+      const allocCount = (ev.laborAllocations || []).filter(a => a && a.status !== 'Cancelled').length;
+      return {
+        value: ev.id,
+        label: `${ev.id} — ${custName}`,
+        sublabel: `${evDate} • ${occasion}`,
+        badge: allocCount > 0 ? `${allocCount} assigned` : 'Unassigned',
+        keywords: `${ev.id} ${custName} ${occasion} ${evDate} ${ev.venue || ''}`,
+        raw: ev
+      };
+    });
+  }, [events]);
 
   // Event Roster Add (From Worker Directory)
   const handleAddLaborToEvent = async (e) => {
@@ -1730,15 +1748,26 @@ const AgencyLabor = () => {
                 Assign registered workers directly from Worker Directory, prevent shift conflicts, track attendance, and compute wages automatically.
               </p>
             </div>
-            <select
-              value={selectedEventId}
-              onChange={(e) => setSelectedEventId(e.target.value)}
-              style={{ padding: '0.5rem 1rem', borderRadius: '6px', border: '1px solid var(--border-color)', background: 'var(--bg-card)', color: 'var(--text-primary)', fontWeight: 600 }}
-            >
-              {events.map(e => (
-                <option key={e.id} value={e.id}>{e.id} - {e.customer?.name || 'Client'} ({e.eventType})</option>
-              ))}
-            </select>
+            <div style={{ width: '100%', maxWidth: '430px', minWidth: '260px', flex: '1 1 280px' }}>
+              <label style={{ display: 'block', fontSize: '0.72rem', fontWeight: 700, color: 'var(--text-secondary)', marginBottom: '0.25rem' }}>
+                Search & Select Event ({events.length} Events)
+              </label>
+              <SearchableSelect
+                options={searchableEventOptions}
+                value={selectedEventId}
+                allowClear={false}
+                onChange={(val) => {
+                  if (val) {
+                    setSelectedEventId(val);
+                    setRosterError('');
+                    setRosterSuccess('');
+                  }
+                }}
+                placeholder="Search by Event ID, Client, Occasion or Date..."
+                searchPlaceholder="Type Event ID (e.g. EV-2026-014), Customer Name, Occasion or Date..."
+                emptyMessage="No events match your search."
+              />
+            </div>
           </div>
 
           {currentEvent ? (

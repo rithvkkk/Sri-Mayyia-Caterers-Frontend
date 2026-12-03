@@ -2,7 +2,8 @@ import React, { useContext, useState, useEffect, useMemo, useRef } from 'react';
 import { AppContext } from '../context/AppContext';
 import { calculatePdfReport, generateSupplierPO, printPdfBlob, downloadPdfBlob } from '../utils/pdfGenerator';
 import { initialVendorCategories } from '../utils/mockData';
-import { Store, ShoppingBag, FileText, Download, Eye, X, Plus, Trash2, Save, Share2, Edit2, Check, ShieldAlert, Search, Printer, Tag, ChevronDown, ChevronRight, Layers, Package, IndianRupee, Camera, Image, Upload, AlertCircle, Phone } from 'lucide-react';
+import SearchableSelect from './Shared/SearchableSelect';
+import { Store, ShoppingBag, FileText, Download, Eye, X, Plus, Trash2, Save, Share2, Edit2, Check, ShieldAlert, Search, Printer, Tag, ChevronDown, ChevronRight, Layers, Package, IndianRupee, Camera, Image, Upload, AlertCircle, Phone, CalendarDays, CheckCircle2 } from 'lucide-react';
 
 const compressImage = (file, maxWidth = 1280, maxHeight = 1280, quality = 0.82, maxOutputBytes = 1.6 * 1024 * 1024) => {
   return new Promise((resolve, reject) => {
@@ -121,7 +122,8 @@ const VendorManagement = () => {
     uploadCloudImage,
     vendorCategories = [],
     addVendorCategory,
-    updateVendorCategory
+    updateVendorCategory,
+    apiCall
   } = useContext(AppContext);
 
   const vendorCategoriesList = (vendorCategories && vendorCategories.length > 0)
@@ -163,6 +165,241 @@ const VendorManagement = () => {
   const [multiMatSearch, setMultiMatSearch] = useState('');
   const [multiMatCatFilter, setMultiMatCatFilter] = useState('All');
   const [isSavingBulk, setIsSavingBulk] = useState(false);
+
+  // Supplier Details & Supply Tracking Modal state
+  const [detailSupplier, setDetailSupplier] = useState(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailApiSummary, setDetailApiSummary] = useState(null);
+  const [detailEventFilter, setDetailEventFilter] = useState('ALL');
+  const [detailCatFilter, setDetailCatFilter] = useState('All');
+  const [detailStartDate, setDetailStartDate] = useState('');
+  const [detailEndDate, setDetailEndDate] = useState('');
+  const [detailTab, setDetailTab] = useState('materials'); // 'materials' | 'events' | 'history'
+  const [inspectedAllocationSupplierId, setInspectedAllocationSupplierId] = useState('');
+
+  // Memoized Searchable Options for Registered Suppliers
+  const searchableSupplierOptions = useMemo(() => {
+    return (suppliers || [])
+      .filter(s => (s.status ? s.status !== 'Inactive' : s.active !== false))
+      .map(s => {
+        const sId = String(s.id || s._id || '');
+        const linkedMats = (rawMaterials || []).filter(rm =>
+          Array.isArray(rm.suppliers) && rm.suppliers.some(sp => String(sp.supplierId) === sId)
+        );
+        const linkedNames = linkedMats.map(m => m.name).join(' ');
+        const phoneStr = s.phone || s.contact || '';
+        return {
+          value: sId,
+          label: s.name || 'Unnamed Supplier',
+          sublabel: `${s.category || 'General'}${s.subCategory ? ` • ${s.subCategory}` : ''}${phoneStr ? ` • ${phoneStr}` : ''}`,
+          badge: linkedMats.length > 0 ? `${linkedMats.length} items` : (s.category || 'Vendor'),
+          keywords: `${s.name} ${s.category || ''} ${s.subCategory || ''} ${phoneStr} ${s.secondaryPhone || ''} ${linkedNames}`,
+          raw: s
+        };
+      });
+  }, [suppliers, rawMaterials]);
+
+  const searchableMaterialOptions = useMemo(() => {
+    return (rawMaterials || []).map(rm => {
+      const mId = String(rm.id || rm._id || '');
+      return {
+        value: mId,
+        label: rm.name || 'Unnamed Material',
+        sublabel: `${rm.category || 'General'} • Base: ₹${Number(rm.costPerUnit || 0).toLocaleString('en-IN')}/${rm.unit || 'kg'}`,
+        badge: rm.category || 'Material',
+        keywords: `${rm.name} ${rm.category || ''} ${rm.unit || ''}`,
+        raw: rm
+      };
+    });
+  }, [rawMaterials]);
+
+  // Compute full supplier supply analytics strictly from live DB state (suppliers, rawMaterials, events)
+  const computeSupplierSupplyAnalytics = (supplierObj, filters = {}) => {
+    if (!supplierObj) return null;
+    const supId = String(supplierObj.id || supplierObj._id || '');
+    const supNameLower = String(supplierObj.name || '').trim().toLowerCase();
+    const { eventId = 'ALL', category = 'All', startDate = '', endDate = '' } = filters;
+
+    const catalogMaterials = (rawMaterials || [])
+      .filter(rm => Array.isArray(rm.suppliers) && rm.suppliers.some(sp => String(sp.supplierId) === supId))
+      .map(rm => {
+        const sp = rm.suppliers.find(x => String(x.supplierId) === supId);
+        return {
+          materialId: String(rm.id || rm._id),
+          name: rm.name,
+          category: rm.category || 'General',
+          unit: sp?.unit || rm.unit || 'kg',
+          unitPrice: sp?.price !== undefined ? Number(sp.price) : Number(rm.costPerUnit || 0),
+          baseCost: Number(rm.costPerUnit || 0),
+          notes: sp?.notes || ''
+        };
+      });
+
+    const suppliedCategories = new Set(catalogMaterials.map(m => m.category).filter(Boolean));
+    if (supplierObj.category) suppliedCategories.add(supplierObj.category);
+
+    const supplyRecords = [];
+    const eventSummaryMap = new Map();
+    const materialAggMap = new Map();
+
+    // Seed material map with catalog items so even catalog items not yet ordered are visible
+    catalogMaterials.forEach(cm => {
+      const key = `${cm.name}__${cm.category}__${cm.unit}`;
+      materialAggMap.set(key, {
+        name: cm.name,
+        category: cm.category,
+        unit: cm.unit,
+        unitPrice: cm.unitPrice,
+        inCatalog: true,
+        totalQtySupplied: 0,
+        totalPurchaseValue: 0,
+        eventIds: new Set()
+      });
+    });
+
+    (events || []).forEach(ev => {
+      const evId = String(ev.id || ev._id || '');
+      const evDate = ev.date || '';
+      const evCustomer = ev.customer?.name || 'Client';
+      const evType = ev.eventType || 'Catering';
+
+      if (eventId && eventId !== 'ALL' && evId !== eventId) return;
+      if (startDate && evDate && evDate < startDate) return;
+      if (endDate && evDate && evDate > endDate) return;
+
+      (ev.manualMaterials || []).forEach(mat => {
+        const matSupId = String(mat?.supplier?._id || mat?.supplier?.id || '').trim();
+        const matSupName = String(mat?.supplier?.name || '').trim().toLowerCase();
+        const matchesSupplier = (supId && matSupId === supId) || (supNameLower && matSupName === supNameLower);
+        if (!matchesSupplier) return;
+
+        const matCategory = mat.category || 'General';
+        if (category && category !== 'All' && matCategory !== category) return;
+
+        const qty = Number(mat.requiredQty) || 0;
+        const unitPrice = Number(mat.costPerUnit) || 0;
+        const totalCost = mat.totalCost !== undefined ? Number(mat.totalCost) : Math.round(qty * unitPrice * 100) / 100;
+        const paidAmount = Number(mat.paidAmount) || 0;
+        const paymentStatus = mat.paymentStatus || (paidAmount >= totalCost && totalCost > 0 ? 'Paid' : paidAmount > 0 ? 'Partial' : 'Pending');
+        const purchaseDate = mat.purchaseDate || evDate;
+
+        suppliedCategories.add(matCategory);
+
+        supplyRecords.push({
+          eventId: evId,
+          customerName: evCustomer,
+          eventType: evType,
+          eventDate: evDate,
+          purchaseDate,
+          materialName: mat.name,
+          category: matCategory,
+          unit: mat.unit || 'kg',
+          requiredQty: qty,
+          unitPrice,
+          totalCost,
+          paidAmount,
+          outstandingAmount: Math.max(0, totalCost - paidAmount),
+          paymentStatus
+        });
+
+        if (!eventSummaryMap.has(evId)) {
+          eventSummaryMap.set(evId, {
+            eventId: evId,
+            customerName: evCustomer,
+            eventType: evType,
+            eventDate: evDate,
+            itemCount: 0,
+            totalQty: 0,
+            totalValue: 0,
+            paidAmount: 0
+          });
+        }
+        const evAgg = eventSummaryMap.get(evId);
+        evAgg.itemCount += 1;
+        evAgg.totalQty += qty;
+        evAgg.totalValue += totalCost;
+        evAgg.paidAmount += paidAmount;
+
+        const matKey = `${mat.name}__${matCategory}__${mat.unit || 'kg'}`;
+        if (!materialAggMap.has(matKey)) {
+          materialAggMap.set(matKey, {
+            name: mat.name,
+            category: matCategory,
+            unit: mat.unit || 'kg',
+            unitPrice,
+            inCatalog: false,
+            totalQtySupplied: 0,
+            totalPurchaseValue: 0,
+            eventIds: new Set()
+          });
+        }
+        const mAgg = materialAggMap.get(matKey);
+        mAgg.totalQtySupplied += qty;
+        mAgg.totalPurchaseValue += totalCost;
+        mAgg.eventIds.add(evId);
+      });
+    });
+
+    const filteredMaterialsSummary = Array.from(materialAggMap.values())
+      .filter(m => category === 'All' || m.category === category)
+      .map(m => ({
+        ...m,
+        eventCount: m.eventIds.size,
+        eventIds: Array.from(m.eventIds)
+      }))
+      .sort((a, b) => b.totalPurchaseValue - a.totalPurchaseValue || a.name.localeCompare(b.name));
+
+    const totalPurchaseValue = supplyRecords.reduce((s, r) => s + r.totalCost, 0);
+    const totalPaid = supplyRecords.reduce((s, r) => s + r.paidAmount, 0);
+    const totalQtySupplied = supplyRecords.reduce((s, r) => s + r.requiredQty, 0);
+
+    return {
+      supplier: supplierObj,
+      categoriesSupplied: Array.from(suppliedCategories).sort(),
+      catalogMaterials,
+      suppliedMaterialsSummary: filteredMaterialsSummary,
+      eventHistory: Array.from(eventSummaryMap.values()).sort((a, b) => String(b.eventDate).localeCompare(String(a.eventDate))),
+      supplyRecords: supplyRecords.sort((a, b) => String(b.purchaseDate).localeCompare(String(a.purchaseDate))),
+      totals: {
+        totalQtySupplied: Math.round(totalQtySupplied * 100) / 100,
+        totalPurchaseValue: Math.round(totalPurchaseValue * 100) / 100,
+        totalPaid: Math.round(totalPaid * 100) / 100,
+        outstandingAmount: Math.round(Math.max(0, totalPurchaseValue - totalPaid) * 100) / 100,
+        eventsCount: eventSummaryMap.size,
+        recordsCount: supplyRecords.length
+      }
+    };
+  };
+
+  const openSupplierDetails = async (supOrRef) => {
+    if (!supOrRef) return;
+    const refId = String(supOrRef.id || supOrRef._id || '');
+    const refName = String(supOrRef.name || '').trim().toLowerCase();
+    const fullSup = suppliers.find(s => String(s.id || s._id) === refId || (refName && String(s.name || '').trim().toLowerCase() === refName)) || supOrRef;
+
+    setDetailSupplier(fullSup);
+    setDetailEventFilter('ALL');
+    setDetailCatFilter('All');
+    setDetailStartDate('');
+    setDetailEndDate('');
+    setDetailTab('materials');
+    setDetailApiSummary(null);
+
+    const supId = String(fullSup.id || fullSup._id || '');
+    if (apiCall && supId) {
+      setDetailLoading(true);
+      try {
+        const res = await apiCall(`/suppliers/${encodeURIComponent(supId)}/supply-history`);
+        if (res && res.supplier) {
+          setDetailApiSummary(res);
+        }
+      } catch (e) {
+        // Fallback to reactive client DB state cleanly
+      } finally {
+        setDetailLoading(false);
+      }
+    }
+  };
 
   useEffect(() => {
     if (events && events.length > 0) {
@@ -759,12 +996,16 @@ const VendorManagement = () => {
     const totalCost = Math.round(qty * unitPrice * 100) / 100;
 
     const manualMat = {
+      rawMaterialId: String(rm.id || rm._id),
       name: rm.name,
       category: rm.category,
       requiredQty: qty,
       unit: supPricing?.unit || rm.unit || 'kg',
       costPerUnit: unitPrice,
       totalCost,
+      purchaseDate: currentEvent?.date || new Date().toISOString().split('T')[0],
+      paymentStatus: 'Pending',
+      paidAmount: 0,
       supplier: {
         _id: String(sup.id || sup._id),
         name: sup.name,
@@ -778,7 +1019,8 @@ const VendorManagement = () => {
     const currentManuals = currentEvent?.manualMaterials || [];
     const updatedEvent = { ...currentEvent, manualMaterials: [...currentManuals, manualMat] };
     
-    // Clear inputs immediately
+    // Clear inputs immediately while keeping vendor inspection active for visibility
+    setInspectedAllocationSupplierId(String(sup.id || sup._id));
     setNewMaterial({ rawMaterialId: '', requiredQty: '', supplierId: '' });
     
     // Save to state, localStorage, and backend
@@ -1410,7 +1652,15 @@ const VendorManagement = () => {
                         </td>
                         {isOps && (
                           <td style={{ textAlign: 'right' }}>
-                            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.4rem' }}>
+                            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.35rem', flexWrap: 'nowrap' }}>
+                              <button
+                                className="btn btn-secondary btn-small"
+                                onClick={() => openSupplierDetails(s)}
+                                title="View Supplier Details, Supplied Materials & Purchase History"
+                                style={{ padding: '0.3rem 0.5rem', fontSize: '0.75rem', display: 'flex', alignItems: 'center', gap: '0.25rem' }}
+                              >
+                                <Eye size={13} /> Details
+                              </button>
                               <button
                                 className="btn btn-primary btn-small"
                                 onClick={() => openMultiLinkModal(s)}
@@ -1721,8 +1971,36 @@ const VendorManagement = () => {
                           </td>
                           <td style={{ fontWeight: 500, color: 'var(--color-primary)' }}>{mat.requiredQty} {mat.unit}</td>
                           <td style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}>{companyProfile?.currency || '₹'} {mat.costPerUnit}</td>
-                          <td style={{ fontWeight: 600 }}>{companyProfile?.currency || '₹'} {mat.totalCost.toLocaleString('en-IN')}</td>
-                          <td style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}>{mat.supplier?.name}</td>
+                          <td style={{ fontWeight: 600 }}>{companyProfile?.currency || '₹'} {Number(mat.totalCost || 0).toLocaleString('en-IN')}</td>
+                          <td style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}>
+                            {mat.supplier?.name ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const sId = String(mat.supplier?._id || mat.supplier?.id || '');
+                                  if (sId) setInspectedAllocationSupplierId(sId);
+                                  openSupplierDetails(mat.supplier);
+                                }}
+                                style={{
+                                  background: 'none',
+                                  border: 'none',
+                                  padding: 0,
+                                  color: 'var(--color-primary)',
+                                  fontWeight: 600,
+                                  cursor: 'pointer',
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '0.25rem',
+                                  textDecoration: 'underline',
+                                  textUnderlineOffset: '2px'
+                                }}
+                                title="View items supplied & purchase history for this supplier"
+                              >
+                                <span>{mat.supplier.name}</span>
+                                <Eye size={12} />
+                              </button>
+                            ) : '—'}
+                          </td>
                           {isOps && (
                             <td>
                               <button
@@ -1743,73 +2021,164 @@ const VendorManagement = () => {
                           </td>
                         </tr>
                       )}
-                      {isOps && (
-                        <tr style={{ background: 'rgba(255, 255, 255, 0.65)' }}>
-                          <td colSpan="2">
-                            <select
-                              className="form-input"
-                              style={{ padding: '0.3rem', fontSize: '0.8rem' }}
-                              value={newMaterial.rawMaterialId}
-                              onChange={e => setNewMaterial({...newMaterial, rawMaterialId: e.target.value})}
-                            >
-                              <option value="">-- Select Material --</option>
-                              {rawMaterials.map(rm => {
-                                const mId = rm.id || rm._id;
-                                return (
-                                  <option key={mId} value={mId}>{rm.name} ({rm.category})</option>
-                                );
-                              })}
-                            </select>
-                          </td>
-                          <td colSpan="2">
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '0.25rem' }}>
-                              <input
-                                type="number"
-                                className="form-input"
-                                placeholder="Qty"
-                                min="0.01"
-                                step="any"
-                                style={{ padding: '0.3rem', fontSize: '0.8rem', width: '60px' }}
-                                value={newMaterial.requiredQty}
-                                onChange={e => setNewMaterial({...newMaterial, requiredQty: e.target.value})}
-                              />
-                              <span style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
-                                {newMaterial.rawMaterialId ? rawMaterials.find(r => String(r.id || r._id) === String(newMaterial.rawMaterialId))?.unit : ''}
-                              </span>
-                            </div>
-                          </td>
-                          <td colSpan="2">
-                            <select
-                              className="form-input"
-                              style={{ padding: '0.3rem', fontSize: '0.8rem' }}
-                              value={newMaterial.supplierId}
-                              onChange={e => setNewMaterial({...newMaterial, supplierId: e.target.value})}
-                            >
-                              <option value="">-- Assign Supplier --</option>
-                              {suppliers.map(s => {
-                                const sId = s.id || s._id;
-                                return (
-                                  <option key={sId} value={sId}>{s.name} ({s.category})</option>
-                                );
-                              })}
-                            </select>
-                          </td>
-                          <td>
-                            <button
-                              type="button"
-                              className="btn btn-primary btn-small"
-                              style={{ padding: '0.3rem' }}
-                              onClick={handleAddMaterial}
-                              title="Add Requirement"
-                            >
-                              <Plus size={14} />
-                            </button>
-                          </td>
-                        </tr>
-                      )}
                     </tbody>
                   </table>
                 </div>
+
+                {/* Overflow-safe Searchable Assignment Bar */}
+                {isOps && (
+                  <div style={{
+                    marginTop: '1rem',
+                    padding: '0.95rem 1rem',
+                    borderRadius: '10px',
+                    background: 'rgba(253, 248, 237, 0.7)',
+                    border: '1px solid rgba(210, 180, 130, 0.5)'
+                  }}>
+                    <div style={{ fontSize: '0.82rem', fontWeight: 700, color: 'var(--color-primary)', marginBottom: '0.65rem', display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                      <Plus size={14} />
+                      <span>Assign Material & Search Registered Supplier</span>
+                    </div>
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '0.65rem', alignItems: 'end' }}>
+                      <div>
+                        <label style={{ display: 'block', fontSize: '0.72rem', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '0.25rem' }}>
+                          Material
+                        </label>
+                        <SearchableSelect
+                          options={searchableMaterialOptions}
+                          value={newMaterial.rawMaterialId}
+                          onChange={(val) => setNewMaterial(prev => ({ ...prev, rawMaterialId: val }))}
+                          placeholder="-- Search Material --"
+                          searchPlaceholder="Type material name or category..."
+                          emptyMessage="No registered raw materials match."
+                        />
+                      </div>
+
+                      <div>
+                        <label style={{ display: 'block', fontSize: '0.72rem', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '0.25rem' }}>
+                          Required Quantity {newMaterial.rawMaterialId ? `(${rawMaterials.find(r => String(r.id || r._id) === String(newMaterial.rawMaterialId))?.unit || 'kg'})` : ''}
+                        </label>
+                        <input
+                          type="number"
+                          className="form-input"
+                          placeholder="Enter Qty"
+                          min="0.01"
+                          step="any"
+                          style={{ padding: '0.45rem 0.65rem', fontSize: '0.85rem', width: '100%' }}
+                          value={newMaterial.requiredQty}
+                          onChange={e => setNewMaterial({ ...newMaterial, requiredQty: e.target.value })}
+                        />
+                      </div>
+
+                      <div>
+                        <label style={{ display: 'block', fontSize: '0.72rem', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '0.25rem' }}>
+                          Assign Registered Supplier
+                        </label>
+                        <SearchableSelect
+                          options={searchableSupplierOptions}
+                          value={newMaterial.supplierId}
+                          onChange={(val) => {
+                            setNewMaterial(prev => ({ ...prev, supplierId: val }));
+                            if (val) setInspectedAllocationSupplierId(val);
+                          }}
+                          placeholder="-- Search Supplier by Name --"
+                          searchPlaceholder="Search vendor name, category, phone..."
+                          emptyMessage="No matching registered suppliers found."
+                        />
+                      </div>
+
+                      <div>
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          style={{ width: '100%', padding: '0.48rem 0.85rem', fontSize: '0.84rem', fontWeight: 700, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '0.35rem' }}
+                          onClick={handleAddMaterial}
+                        >
+                          <Plus size={15} /> Allocate Item
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* Inline Selected Vendor Supply Visibility Card */}
+                {(() => {
+                  const activeSupId = newMaterial.supplierId || inspectedAllocationSupplierId;
+                  if (!activeSupId) return null;
+                  const supObj = suppliers.find(s => String(s.id || s._id) === String(activeSupId));
+                  if (!supObj) return null;
+                  const analytics = computeSupplierSupplyAnalytics(supObj);
+                  if (!analytics) return null;
+                  return (
+                    <div style={{
+                      marginTop: '1rem',
+                      padding: '0.9rem 1rem',
+                      borderRadius: '10px',
+                      border: '1px solid #cbd5e1',
+                      background: '#f8fafc'
+                    }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem', marginBottom: '0.65rem' }}>
+                        <div>
+                          <div style={{ fontSize: '0.88rem', fontWeight: 700, color: 'var(--color-primary)', display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                            <Store size={15} />
+                            <span>Supplier Overview: {supObj.name}</span>
+                            <span className="badge badge-info" style={{ fontSize: '0.68rem' }}>{supObj.category || 'General'}</span>
+                          </div>
+                          <div style={{ fontSize: '0.74rem', color: 'var(--text-secondary)', marginTop: '0.15rem' }}>
+                            Contact: {supObj.phone || supObj.contact || 'N/A'} | Events Supplied: <strong>{analytics.totals.eventsCount}</strong> | Total Qty: <strong>{analytics.totals.totalQtySupplied}</strong> | Total Value: <strong>{formatCurrency(analytics.totals.totalPurchaseValue)}</strong>
+                          </div>
+                        </div>
+                        <div style={{ display: 'flex', gap: '0.4rem' }}>
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-small"
+                            onClick={() => openSupplierDetails(supObj)}
+                            style={{ fontSize: '0.74rem', fontWeight: 600, display: 'flex', alignItems: 'center', gap: '0.3rem' }}
+                          >
+                            <Eye size={13} /> Full Supply History
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setInspectedAllocationSupplierId('')}
+                            style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#64748b', padding: '0.2rem' }}
+                            title="Dismiss panel"
+                          >
+                            <X size={14} />
+                          </button>
+                        </div>
+                      </div>
+
+                      {analytics.suppliedMaterialsSummary.length > 0 ? (
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem' }}>
+                          {analytics.suppliedMaterialsSummary.slice(0, 8).map((item, idx) => (
+                            <span
+                              key={`${item.name}-${idx}`}
+                              style={{
+                                fontSize: '0.73rem',
+                                background: '#ffffff',
+                                border: '1px solid #e2e8f0',
+                                borderRadius: '6px',
+                                padding: '0.28rem 0.55rem',
+                                color: '#0f172a'
+                              }}
+                            >
+                              <strong>{item.name}</strong> ({item.category}) • ₹{item.unitPrice}/{item.unit}
+                              {item.totalQtySupplied > 0 && ` • Supplied: ${item.totalQtySupplied} ${item.unit}`}
+                            </span>
+                          ))}
+                          {analytics.suppliedMaterialsSummary.length > 8 && (
+                            <span style={{ fontSize: '0.73rem', color: 'var(--color-primary)', alignSelf: 'center', fontWeight: 600 }}>
+                              +{analytics.suppliedMaterialsSummary.length - 8} more...
+                            </span>
+                          )}
+                        </div>
+                      ) : (
+                        <p style={{ fontSize: '0.76rem', color: 'var(--text-secondary)', margin: 0 }}>
+                          No materials linked or previously supplied by {supObj.name} yet.
+                        </p>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
 
               {/* Right Column: Cost Summary & Supplier PO */}
@@ -2715,6 +3084,336 @@ const VendorManagement = () => {
           </div>
         </div>
       )}
+
+      {/* MODAL: SUPPLIER DETAILS & SUPPLY TRACKING (STRICTLY DB-DRIVEN) */}
+      {detailSupplier && (() => {
+        const analytics = computeSupplierSupplyAnalytics(detailSupplier, {
+          eventId: detailEventFilter,
+          category: detailCatFilter,
+          startDate: detailStartDate,
+          endDate: detailEndDate
+        }) || {
+          supplier: detailSupplier,
+          categoriesSupplied: [],
+          catalogMaterials: [],
+          suppliedMaterialsSummary: [],
+          eventHistory: [],
+          supplyRecords: [],
+          totals: { totalQtySupplied: 0, totalPurchaseValue: 0, totalPaid: 0, outstandingAmount: 0, eventsCount: 0, recordsCount: 0 }
+        };
+
+        const supMeta = detailApiSummary?.supplier || detailSupplier;
+        const supPhone = supMeta.phone || supMeta.contact || 'N/A';
+        const supCategories = analytics.categoriesSupplied;
+
+        return (
+          <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, backgroundColor: 'rgba(0,0,0,0.65)', zIndex: 1300, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '1rem' }}>
+            <div className="glass-card" style={{ maxWidth: '1040px', width: '100%', maxHeight: '92vh', display: 'flex', flexDirection: 'column', overflow: 'hidden', background: 'var(--bg-card)' }}>
+              {/* Modal Header */}
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', borderBottom: '1px solid var(--border-color)', paddingBottom: '0.85rem', marginBottom: '0.9rem', gap: '0.75rem' }}>
+                <div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                    <Store size={20} className="accent-text" />
+                    <h2 style={{ fontSize: '1.25rem', margin: 0 }}>{supMeta.name || 'Supplier Details'}</h2>
+                    <span className={`badge ${(supMeta.status ? supMeta.status === 'Active' : supMeta.active !== false) ? 'badge-success' : 'badge-danger'}`}>
+                      {supMeta.status || (supMeta.active !== false ? 'Active' : 'Inactive')}
+                    </span>
+                    {detailLoading && <span className="badge badge-info">Syncing DB records...</span>}
+                  </div>
+                  <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', marginTop: '0.35rem', display: 'flex', flexWrap: 'wrap', gap: '0.9rem' }}>
+                    <span><strong>Phone:</strong> {supPhone}{supMeta.secondaryPhone ? ` / ${supMeta.secondaryPhone}` : ''}</span>
+                    {supMeta.email && <span><strong>Email:</strong> {supMeta.email}</span>}
+                    {supMeta.address && <span><strong>Address:</strong> {supMeta.address}</span>}
+                    <span><strong>Primary Category:</strong> {supMeta.category || 'General'}{supMeta.subCategory ? ` (${supMeta.subCategory})` : ''}</span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setDetailSupplier(null)}
+                  style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'var(--text-secondary)', padding: '0.2rem' }}
+                  title="Close"
+                >
+                  <X size={20} />
+                </button>
+              </div>
+
+              {/* KPI Strip */}
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: '0.65rem', marginBottom: '0.9rem', flexShrink: 0 }}>
+                <div style={{ padding: '0.65rem 0.85rem', borderRadius: '8px', background: '#f8fafc', border: '1px solid #e2e8f0' }}>
+                  <div style={{ fontSize: '0.7rem', color: 'var(--text-secondary)', fontWeight: 600 }}>Materials Supplied</div>
+                  <div style={{ fontSize: '1.15rem', fontWeight: 800, color: 'var(--text-primary)' }}>
+                    {analytics.suppliedMaterialsSummary.length}
+                  </div>
+                  <div style={{ fontSize: '0.68rem', color: 'var(--text-secondary)' }}>
+                    Categories: {supCategories.length > 0 ? supCategories.join(', ') : '—'}
+                  </div>
+                </div>
+                <div style={{ padding: '0.65rem 0.85rem', borderRadius: '8px', background: '#f8fafc', border: '1px solid #e2e8f0' }}>
+                  <div style={{ fontSize: '0.7rem', color: 'var(--text-secondary)', fontWeight: 600 }}>Total Qty Supplied</div>
+                  <div style={{ fontSize: '1.15rem', fontWeight: 800, color: 'var(--color-primary)' }}>
+                    {analytics.totals.totalQtySupplied.toLocaleString('en-IN')}
+                  </div>
+                  <div style={{ fontSize: '0.68rem', color: 'var(--text-secondary)' }}>
+                    Across {analytics.totals.eventsCount} Event(s)
+                  </div>
+                </div>
+                <div style={{ padding: '0.65rem 0.85rem', borderRadius: '8px', background: '#ecfdf5', border: '1px solid #a7f3d0' }}>
+                  <div style={{ fontSize: '0.7rem', color: '#065f46', fontWeight: 600 }}>Total Purchase Value</div>
+                  <div style={{ fontSize: '1.15rem', fontWeight: 800, color: '#047857' }}>
+                    {formatCurrency(analytics.totals.totalPurchaseValue)}
+                  </div>
+                  <div style={{ fontSize: '0.68rem', color: '#065f46' }}>
+                    {analytics.totals.recordsCount} Purchase Record(s)
+                  </div>
+                </div>
+                <div style={{ padding: '0.65rem 0.85rem', borderRadius: '8px', background: '#fffbeb', border: '1px solid #fde68a' }}>
+                  <div style={{ fontSize: '0.7rem', color: '#92400e', fontWeight: 600 }}>Outstanding Payment</div>
+                  <div style={{ fontSize: '1.15rem', fontWeight: 800, color: '#b45309' }}>
+                    {formatCurrency(analytics.totals.outstandingAmount)}
+                  </div>
+                  <div style={{ fontSize: '0.68rem', color: '#92400e' }}>
+                    Paid: {formatCurrency(analytics.totals.totalPaid)}
+                  </div>
+                </div>
+              </div>
+
+              {/* Filter Bar: Event, Date Range, Category */}
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.6rem', alignItems: 'center', marginBottom: '0.85rem', padding: '0.65rem 0.75rem', borderRadius: '8px', background: 'rgba(0,0,0,0.02)', border: '1px solid var(--border-color)', flexShrink: 0 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', fontSize: '0.76rem', fontWeight: 700, color: 'var(--text-secondary)' }}>
+                  <Search size={14} /> Filters:
+                </div>
+                <select
+                  className="form-input"
+                  style={{ width: 'auto', minWidth: '180px', padding: '0.32rem 0.55rem', fontSize: '0.78rem' }}
+                  value={detailEventFilter}
+                  onChange={e => setDetailEventFilter(e.target.value)}
+                >
+                  <option value="ALL">All Events ({events.length})</option>
+                  {events.map(ev => (
+                    <option key={ev.id} value={ev.id}>{ev.id} - {ev.customer?.name || 'Client'} ({ev.date})</option>
+                  ))}
+                </select>
+                <select
+                  className="form-input"
+                  style={{ width: 'auto', minWidth: '140px', padding: '0.32rem 0.55rem', fontSize: '0.78rem' }}
+                  value={detailCatFilter}
+                  onChange={e => setDetailCatFilter(e.target.value)}
+                >
+                  <option value="All">All Categories</option>
+                  {supCategories.map(cat => (
+                    <option key={cat} value={cat}>{cat}</option>
+                  ))}
+                </select>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', fontSize: '0.75rem' }}>
+                  <span>From:</span>
+                  <input
+                    type="date"
+                    className="form-input"
+                    style={{ width: 'auto', padding: '0.28rem 0.45rem', fontSize: '0.76rem' }}
+                    value={detailStartDate}
+                    onChange={e => setDetailStartDate(e.target.value)}
+                  />
+                  <span>To:</span>
+                  <input
+                    type="date"
+                    className="form-input"
+                    style={{ width: 'auto', padding: '0.28rem 0.45rem', fontSize: '0.76rem' }}
+                    value={detailEndDate}
+                    onChange={e => setDetailEndDate(e.target.value)}
+                  />
+                </div>
+                {(detailEventFilter !== 'ALL' || detailCatFilter !== 'All' || detailStartDate || detailEndDate) && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-small"
+                    style={{ fontSize: '0.72rem', padding: '0.28rem 0.5rem' }}
+                    onClick={() => {
+                      setDetailEventFilter('ALL');
+                      setDetailCatFilter('All');
+                      setDetailStartDate('');
+                      setDetailEndDate('');
+                    }}
+                  >
+                    Reset Filters
+                  </button>
+                )}
+              </div>
+
+              {/* Sub-Navigation Tabs */}
+              <div className="tabs-header" style={{ marginBottom: '0.75rem', flexShrink: 0 }}>
+                <button
+                  type="button"
+                  className={`tab-btn ${detailTab === 'materials' ? 'active' : ''}`}
+                  onClick={() => setDetailTab('materials')}
+                >
+                  Supplied Materials ({analytics.suppliedMaterialsSummary.length})
+                </button>
+                <button
+                  type="button"
+                  className={`tab-btn ${detailTab === 'events' ? 'active' : ''}`}
+                  onClick={() => setDetailTab('events')}
+                >
+                  Event-Wise Supplies ({analytics.eventHistory.length})
+                </button>
+                <button
+                  type="button"
+                  className={`tab-btn ${detailTab === 'history' ? 'active' : ''}`}
+                  onClick={() => setDetailTab('history')}
+                >
+                  Purchase Log ({analytics.supplyRecords.length})
+                </button>
+              </div>
+
+              {/* Scrollable Content */}
+              <div style={{ flex: 1, overflowY: 'auto' }}>
+                {detailTab === 'materials' && (
+                  <table className="custom-table" style={{ fontSize: '0.82rem' }}>
+                    <thead>
+                      <tr>
+                        <th>Material Name</th>
+                        <th>Category</th>
+                        <th>Unit</th>
+                        <th>Unit Price</th>
+                        <th>Total Qty Supplied</th>
+                        <th>Events Supplied</th>
+                        <th>Total Purchase Value</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {analytics.suppliedMaterialsSummary.map((item, idx) => (
+                        <tr key={`${item.name}-${idx}`}>
+                          <td style={{ fontWeight: 700 }}>{item.name}</td>
+                          <td><span className="badge badge-info" style={{ fontSize: '0.7rem' }}>{item.category}</span></td>
+                          <td>{item.unit}</td>
+                          <td style={{ fontWeight: 600 }}>{formatCurrency(item.unitPrice)} / {item.unit}</td>
+                          <td style={{ fontWeight: 600, color: 'var(--color-primary)' }}>
+                            {item.totalQtySupplied > 0 ? `${item.totalQtySupplied} ${item.unit}` : 'Catalog Only (0)'}
+                          </td>
+                          <td>
+                            {item.eventIds.length > 0 ? (
+                              <span style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
+                                {item.eventIds.join(', ')}
+                              </span>
+                            ) : (
+                              <span style={{ color: 'var(--text-muted)' }}>No event orders yet</span>
+                            )}
+                          </td>
+                          <td style={{ fontWeight: 700, color: '#047857' }}>{formatCurrency(item.totalPurchaseValue)}</td>
+                        </tr>
+                      ))}
+                      {analytics.suppliedMaterialsSummary.length === 0 && (
+                        <tr>
+                          <td colSpan="7" style={{ textAlign: 'center', padding: '2rem', color: 'var(--text-secondary)' }}>
+                            No supplied materials match the selected filters.
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                )}
+
+                {detailTab === 'events' && (
+                  <table className="custom-table" style={{ fontSize: '0.82rem' }}>
+                    <thead>
+                      <tr>
+                        <th>Event ID & Customer</th>
+                        <th>Occasion</th>
+                        <th>Event Date</th>
+                        <th>Items Supplied</th>
+                        <th>Total Qty</th>
+                        <th>Total Purchase</th>
+                        <th>Paid / Outstanding</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {analytics.eventHistory.map(evRow => (
+                        <tr key={evRow.eventId}>
+                          <td>
+                            <div style={{ fontWeight: 700 }}>{evRow.eventId}</div>
+                            <div style={{ fontSize: '0.74rem', color: 'var(--text-secondary)' }}>{evRow.customerName}</div>
+                          </td>
+                          <td>{evRow.eventType}</td>
+                          <td>{evRow.eventDate || '—'}</td>
+                          <td>{evRow.itemCount} item(s)</td>
+                          <td style={{ fontWeight: 600 }}>{evRow.totalQty}</td>
+                          <td style={{ fontWeight: 700, color: 'var(--color-primary)' }}>{formatCurrency(evRow.totalValue)}</td>
+                          <td>
+                            <div style={{ fontSize: '0.75rem', color: '#047857' }}>Paid: {formatCurrency(evRow.paidAmount)}</div>
+                            <div style={{ fontSize: '0.75rem', color: '#b45309', fontWeight: 600 }}>
+                              Due: {formatCurrency(Math.max(0, evRow.totalValue - evRow.paidAmount))}
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                      {analytics.eventHistory.length === 0 && (
+                        <tr>
+                          <td colSpan="7" style={{ textAlign: 'center', padding: '2rem', color: 'var(--text-secondary)' }}>
+                            No event supply records found for this supplier under the selected filters.
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                )}
+
+                {detailTab === 'history' && (
+                  <table className="custom-table" style={{ fontSize: '0.82rem' }}>
+                    <thead>
+                      <tr>
+                        <th>Date</th>
+                        <th>Event ID & Customer</th>
+                        <th>Material</th>
+                        <th>Category</th>
+                        <th>Qty</th>
+                        <th>Unit Cost</th>
+                        <th>Total Value</th>
+                        <th>Payment</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {analytics.supplyRecords.map((rec, idx) => (
+                        <tr key={`${rec.eventId}-${rec.materialName}-${idx}`}>
+                          <td>{rec.purchaseDate || rec.eventDate || '—'}</td>
+                          <td>
+                            <div style={{ fontWeight: 600 }}>{rec.eventId}</div>
+                            <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)' }}>{rec.customerName}</div>
+                          </td>
+                          <td style={{ fontWeight: 600 }}>{rec.materialName}</td>
+                          <td><span className="badge badge-info" style={{ fontSize: '0.68rem' }}>{rec.category}</span></td>
+                          <td>{rec.requiredQty} {rec.unit}</td>
+                          <td>{formatCurrency(rec.unitPrice)}</td>
+                          <td style={{ fontWeight: 700 }}>{formatCurrency(rec.totalCost)}</td>
+                          <td>
+                            <span className={`badge ${
+                              rec.paymentStatus === 'Paid' ? 'badge-success' :
+                              rec.paymentStatus === 'Partial' ? 'badge-warning' : 'badge-info'
+                            }`} style={{ fontSize: '0.68rem' }}>
+                              {rec.paymentStatus}
+                            </span>
+                          </td>
+                        </tr>
+                      ))}
+                      {analytics.supplyRecords.length === 0 && (
+                        <tr>
+                          <td colSpan="8" style={{ textAlign: 'center', padding: '2rem', color: 'var(--text-secondary)' }}>
+                            No historical purchase allocations recorded yet for this supplier.
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '0.85rem', borderTop: '1px solid var(--border-color)', paddingTop: '0.75rem', flexShrink: 0 }}>
+                <button type="button" className="btn btn-secondary" onClick={() => setDetailSupplier(null)}>
+                  Close
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 };

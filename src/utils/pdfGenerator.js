@@ -2053,7 +2053,8 @@ export const generateVectorOccasionMenuPdf = (event, subFunction, companyProfile
 
     const { sections } = getOrderedMenuSections(selectedDishes, {
       categoryOrder: sub?.categoryOrder,
-      dishOrder: sub?.dishOrder || rawItemIds
+      dishOrder: sub?.dishOrder || rawItemIds,
+      menuHierarchy: sub?.menuHierarchy
     });
 
     // 4. Render categories and items in 2 columns
@@ -2062,7 +2063,8 @@ export const generateVectorOccasionMenuPdf = (event, subFunction, companyProfile
       const items = sec.items;
       if (!items || items.length === 0) return;
 
-      if (y > ph - 35) {
+      // Ensure at least banner (11mm) + first dish row (7mm) fit on current page
+      if (y > ph - 43) {
         doc.addPage();
         drawOrnateBorder();
         y = 20;
@@ -2382,13 +2384,14 @@ export const generateExecutiveMenuPdf = (event, subFunction, companyProfile, dis
   subList = sortSubFunctionsChronologically(subList, event?.date);
 
   // Helper to build dishes for a sub-function using Master Menu Hierarchy Engine
-  const resolveSubDishes = (sub) => {
+  const resolveSubSections = (sub) => {
     const rawItemIds = Array.isArray(sub?.menuItems) ? sub.menuItems : [];
     const resolved = resolveDishObjects(rawItemIds, dishesList);
-    return sortMenuDishes(resolved, {
+    return getOrderedMenuSections(resolved, {
       categoryOrder: sub?.categoryOrder,
-      dishOrder: sub?.dishOrder || rawItemIds
-    });
+      dishOrder: sub?.dishOrder || rawItemIds,
+      menuHierarchy: sub?.menuHierarchy
+    }).sections;
   };
 
   // PAGE 1 HEADER
@@ -2488,56 +2491,53 @@ export const generateExecutiveMenuPdf = (event, subFunction, companyProfile, dis
       currentY += 5;
     }
 
-    const dishes = resolveSubDishes(sub);
+    const subSections = resolveSubSections(sub);
 
     let sessionCounter = 1;
-    let currentCategory = '';
 
-    dishes.forEach((d) => {
-      checkPageBreak(8);
-
-      const dCat = (d.category || 'Special Items').toUpperCase();
-
-      if (dCat !== currentCategory) {
-        currentCategory = dCat;
-        checkPageBreak(12);
-        currentY += 2.5;
-        doc.setFont('times', 'bold');
-        doc.setFontSize(10.5);
-        doc.setTextColor(...navyColor);
-        doc.text(currentCategory, 24, currentY);
-        const catWidth = doc.getTextWidth(currentCategory);
-        doc.setDrawColor(...goldColor);
-        doc.setLineWidth(0.3);
-        doc.line(24, currentY + 1.2, 24 + catWidth, currentY + 1.2);
-        currentY += 6.0;
-      }
-
-      // Dish number
+    subSections.forEach((sec) => {
+      if (!sec.items || sec.items.length === 0) return;
+      checkPageBreak(18);
+      currentY += 2.5;
       doc.setFont('times', 'bold');
-      doc.setFontSize(9.5);
-      doc.setTextColor(...blackColor);
-      doc.text(`${sessionCounter}.`, 32, currentY, { align: 'right' });
+      doc.setFontSize(10.5);
+      doc.setTextColor(...navyColor);
+      doc.text(sec.category, 24, currentY);
+      const catWidth = doc.getTextWidth(sec.category);
+      doc.setDrawColor(...goldColor);
+      doc.setLineWidth(0.3);
+      doc.line(24, currentY + 1.2, 24 + catWidth, currentY + 1.2);
+      currentY += 6.0;
 
-      // Dish Name
-      let dName = (d.name || '').toUpperCase();
-      if (doc.getTextWidth(dName) > 150) {
-        doc.setFontSize(8.5);
+      sec.items.forEach((d) => {
+        checkPageBreak(8);
+
+        // Dish number
+        doc.setFont('times', 'bold');
+        doc.setFontSize(9.5);
+        doc.setTextColor(...blackColor);
+        doc.text(`${sessionCounter}.`, 32, currentY, { align: 'right' });
+
+        // Dish Name
+        let dName = (d.name || '').toUpperCase();
         if (doc.getTextWidth(dName) > 150) {
-          dName = doc.splitTextToSize(dName, 148)[0] + '...';
+          doc.setFontSize(8.5);
+          if (doc.getTextWidth(dName) > 150) {
+            dName = doc.splitTextToSize(dName, 148)[0] + '...';
+          }
         }
-      }
-      doc.text(dName, 36, currentY);
+        doc.text(dName, 36, currentY);
 
-      if (d.dietary && d.dietary.includes('Special Signature')) {
-        doc.setFont('times', 'italic');
-        doc.setFontSize(8);
-        doc.setTextColor(...redColor);
-        doc.text('(Signature)', 36 + doc.getTextWidth(dName) + 2.5, currentY);
-      }
+        if (d.dietary && d.dietary.includes('Special Signature')) {
+          doc.setFont('times', 'italic');
+          doc.setFontSize(8);
+          doc.setTextColor(...redColor);
+          doc.text('(Signature)', 36 + doc.getTextWidth(dName) + 2.5, currentY);
+        }
 
-      sessionCounter++;
-      currentY += 5.5;
+        sessionCounter++;
+        currentY += 5.5;
+      });
     });
 
     currentY += 5; // Spacing after session
@@ -2751,7 +2751,8 @@ export const generateGoldMenuPdf = (event, subFunction, companyProfile, dishesLi
 
     const { sections: orderedSections } = getOrderedMenuSections(resolved, {
       categoryOrder: sub?.categoryOrder,
-      dishOrder: sub?.dishOrder || rawItemIds
+      dishOrder: sub?.dishOrder || rawItemIds,
+      menuHierarchy: sub?.menuHierarchy
     });
 
     return orderedSections.map(sec => ({
@@ -3384,11 +3385,16 @@ export const generateOccasionMenuPdf = (event, subFunction, companyProfile, temp
 
     const { sections: orderedSections } = getOrderedMenuSections(resolved, {
       categoryOrder: sub?.categoryOrder,
-      dishOrder: sub?.dishOrder || rawItemIds
+      dishOrder: sub?.dishOrder || rawItemIds,
+      menuHierarchy: sub?.menuHierarchy
     });
 
     return orderedSections.map(sec => ({
       category: sec.category,
+      subGroups: (sec.subGroups || []).map(sg => ({
+        title: sg.title || sg.subCategory || '',
+        items: (sg.items || []).map(d => (d.name || '').toUpperCase())
+      })),
       items: sec.items.map(d => (d.name || '').toUpperCase())
     }));
   };
@@ -3422,15 +3428,35 @@ export const generateOccasionMenuPdf = (event, subFunction, companyProfile, temp
       if (s.category) {
         renderLines.push({ type: 'category', text: s.category });
       }
-      s.items.forEach(item => {
-        renderLines.push({ type: 'item', text: item });
-      });
+      const subGroups = Array.isArray(s.subGroups) ? s.subGroups : [];
+      const showSubHeadings = subGroups.length > 1;
+      if (subGroups.length > 0) {
+        subGroups.forEach(sg => {
+          if (showSubHeadings && sg.title && sg.title.toUpperCase() !== s.category && sg.title !== 'General Items') {
+            renderLines.push({ type: 'subcategory', text: sg.title.toUpperCase() });
+          }
+          (sg.items || []).forEach(item => {
+            renderLines.push({ type: 'item', text: item });
+          });
+        });
+      } else {
+        s.items.forEach(item => {
+          renderLines.push({ type: 'item', text: item });
+        });
+      }
     });
 
     const MAX_LINES_PER_PAGE = 18;
     const pageChunks = [];
-    for (let i = 0; i < renderLines.length; i += MAX_LINES_PER_PAGE) {
-      pageChunks.push(renderLines.slice(i, i + MAX_LINES_PER_PAGE));
+    let cursor = 0;
+    while (cursor < renderLines.length) {
+      let endIdx = Math.min(cursor + MAX_LINES_PER_PAGE, renderLines.length);
+      // Prevent category or subcategory heading from appearing orphaned at the very bottom of a page
+      while (endIdx > cursor + 1 && endIdx < renderLines.length && (renderLines[endIdx - 1].type === 'category' || renderLines[endIdx - 1].type === 'subcategory')) {
+        endIdx--;
+      }
+      pageChunks.push(renderLines.slice(cursor, endIdx));
+      cursor = endIdx;
     }
     if (pageChunks.length === 0) pageChunks.push([]);
 
@@ -3529,6 +3555,12 @@ export const generateOccasionMenuPdf = (event, subFunction, companyProfile, temp
           doc.setTextColor(...primaryColor);
           doc.text(entry.text, 95.5, curY, { align: 'center' });
           curY += stepY;
+        } else if (entry.type === 'subcategory') {
+          doc.setFont('times', 'bolditalic');
+          doc.setFontSize(9.2);
+          doc.setTextColor(120, 82, 30);
+          doc.text(`• ${entry.text} •`, 95.5, curY, { align: 'center' });
+          curY += stepY * 0.9;
         } else {
           sessionItemNum++;
           // Column 1: SL NO (center X = 22.45 mm)
