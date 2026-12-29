@@ -323,6 +323,11 @@ export const getCategoryHierarchyRank = (categoryName, customCategoryOrder = [])
     return 17;
   }
 
+  // Regional main-course groups ("North Indian Specialties") are Tier 8, not "special" items served after paan
+  if (lower.includes('north indian') || lower.includes('south indian')) {
+    return 8;
+  }
+
   // Tier 18: Special Items & Live Counters
   if (
     lower.includes('special') ||
@@ -694,14 +699,16 @@ export const getOrderedMenuSections = (dishes = [], options = {}) => {
   const categoryMap = new Map();
   sortedDishes.forEach(dish => {
     const rawCat = (dish.category || 'Special Items').trim();
-    if (!categoryMap.has(rawCat)) {
-      categoryMap.set(rawCat, []);
+    // Key case-insensitively so "Soups" and "SOUPS" don't become two identical sections
+    const catKey = rawCat.toUpperCase();
+    if (!categoryMap.has(catKey)) {
+      categoryMap.set(catKey, { rawCat, catDishes: [] });
     }
-    categoryMap.get(rawCat).push(dish);
+    categoryMap.get(catKey).catDishes.push(dish);
   });
 
   const sections = [];
-  categoryMap.forEach((catDishes, rawCat) => {
+  categoryMap.forEach(({ rawCat, catDishes }) => {
     // Group subcategories within this category
     const subMap = new Map();
     catDishes.forEach(d => {

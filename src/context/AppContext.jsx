@@ -1806,8 +1806,10 @@ export const AppProvider = ({ children }) => {
       if (res) {
         setEvents(prev => prev.map(e => (String(e.id || e._id) === targetId) ? res : e));
       }
+      return res; // null when the server did not confirm the save
     } catch (err) {
       console.warn('Background updateEvent sync error:', err);
+      return null;
     }
   };
 
